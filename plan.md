@@ -20,6 +20,52 @@ DuckDB is an embedded analytical database with rich SQL support (native types fo
 
 ---
 
+## Key DuckDB-Specific Findings (Discovered During Implementation)
+
+### Sequence Management
+- **No ALTER SEQUENCE**: `ALTER SEQUENCE RESTART WITH N` and `ALTER SEQUENCE START WITH N` are not implemented. `setval()` does not exist.
+- **No CREATE OR REPLACE SEQUENCE when depended on**: `CREATE OR REPLACE SEQUENCE` raises `DependencyException` when a table column references the sequence via `DEFAULT nextval('seq')`.
+- **Only way to advance**: Call `nextval()` repeatedly (impractical for large tables). The workaround for M2M through table copies is to skip copying the `id` column and let the sequence generate fresh IDs.
+- **Alternating sequence names**: During `_remake_table`, we use `table_col_seq` / `table_col_seq_alt` alternating names to avoid recreating a sequence with the same name in the same transaction (DuckDB MVCC blocks same-name DROP+CREATE in one transaction).
+
+### ALTER TABLE Limitations
+- **RENAME COLUMN blocked by indexes**: `ALTER TABLE RENAME COLUMN` raises `DependencyException` if any non-PK user-created index exists on the table. Fix: drop indexes, rename, recreate with substituted column name.
+- **DROP COLUMN blocked by indexes**: `ALTER TABLE DROP COLUMN` fails when user indexes exist. Always use `_remake_table` instead.
+- **RENAME TABLE blocked by indexes**: `ALTER TABLE RENAME TO` fails when user indexes exist. Drop, rename table, recreate with substituted table name.
+- **No ADD CONSTRAINT**: Foreign keys, UNIQUE, and CHECK constraints must be declared inline in `CREATE TABLE`. They cannot be added later via `ALTER TABLE`.
+
+### MVCC / DDL Transactionality
+- **Cannot DROP + CREATE same-name index in one transaction**: After dropping an index, creating one with the same name in the same transaction fails with "Catalog Error: already exists". Always use a different name when recreating (substitute table/column prefix).
+- **Transactions abort on error**: Any caught DuckDB exception inside a transaction leaves the connection in "aborted" state. All subsequent statements fail. Avoid swallowing DuckDB errors inside transactions.
+
+### index_together in Django 6.x
+- `Meta.index_together` is removed in Django 6.x — there is no `model._meta.index_together` attribute.
+- `index_together` indexes are created via `CreateModel.database_forwards` calling `schema_editor.alter_index_together()` separately from `create_model`.
+- `model._meta.indexes` does NOT include `index_together` indexes.
+- `_remake_table` (which rebuilds from `model._meta.indexes`) loses `index_together` indexes.
+- Fix: for pure column renames, use the drop-rename-recreate approach using actual DB index SQL rather than model meta.
+
+### FK Constraints
+- DuckDB enforces FK constraints at the DB level with no way to disable them.
+- FKs block `DROP TABLE` and `ALTER TABLE RENAME` on referenced tables.
+- Solution: set `sql_create_fk = sql_create_inline_fk = sql_create_column_inline_fk = None` — never emit FK DDL. Application-level validation still works.
+- Without FK enforcement, cascade updates after PK type change must be done manually: after changing a parent PK type, rebuild all FK child tables (transitively, for MTI chains).
+
+### M2M Through Tables
+- Auto-created M2M through tables have `unique_together` which generates a UNIQUE INDEX.
+- This means `_table_has_user_indexes()` returns True for them; `ALTER TABLE RENAME COLUMN` is blocked.
+- When renaming M2M through tables (different-table case): create new table, INSERT without `id` (let sequence generate fresh ids), delete old table. Don't copy `id` because DuckDB sequences can't be reseeded.
+- When M2M through table has same name (same-table case): use `_remake_table` with `alter_fields`.
+
+### DuckDB Python API Quirks
+- `cursor()` returns an independent connection with its own transaction state — DON'T use it; wrap the main connection directly.
+- After DML, DuckDB returns a synthetic result set with a single `Count` column. Must be consumed or it blocks subsequent queries.
+- `rowcount` always returns -1; affected rows come from the `Count` result.
+- `duckdb_indexes()` returns `expressions` as a string like `[col1, col2]` (unquoted column names).
+- Sequences: `nextval('seq_name')` requires a string literal (single quotes), NOT a column reference in DEFAULT expressions — so `DEFAULT nextval('seq')` works but `DEFAULT nextval(seq)` raises `BinderException`.
+
+---
+
 ## Phase 0: Project Setup with uv
 
 Start from a clean repo. Discard existing scaffold.
