@@ -610,9 +610,10 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         else:
             if field.db_parameters(connection=self.connection)["type"] is None:
                 return
-            # DuckDB 1.5.1 bug: ALTER TABLE DROP COLUMN is unreliable in
-            # transactions — even after DROP INDEX, DuckDB's catalog still sees
-            # the old index dependency and raises:
+            # DuckDB bug (https://github.com/duckdb/duckdb/issues/17015):
+            # ALTER TABLE DROP COLUMN inside a transaction sees stale catalog
+            # state — even after DROP INDEX in the same tx, DuckDB still reports
+            # the index dependency and raises:
             #   "Cannot drop this column: an index depends on it!"
             #   "Cannot drop this column: an index depends on a column after it!"
             # To avoid this entirely, always use _remake_table for DROP COLUMN.

@@ -25,9 +25,10 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     can_create_inline_fk = False
     supports_foreign_keys = False
 
-    # DuckDB 1.5.1 bug: ALTER TABLE DROP COLUMN is unreliable in transactions
-    # (even after DROP INDEX, the catalog still sees the dependency).  Our
-    # remove_field() always uses _remake_table instead.
+    # DuckDB bug: ALTER TABLE DROP COLUMN is unreliable in transactions —
+    # even after DROP INDEX, the catalog still sees the old dependency.
+    # Tracked at https://github.com/duckdb/duckdb/issues/17015
+    # Our remove_field() always uses _remake_table instead.
     can_alter_table_drop_column = False
 
     # SELECT ... FOR UPDATE is not supported

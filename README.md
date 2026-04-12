@@ -180,7 +180,7 @@ CREATE TABLE "myapp_mymodel" (
 
 ### Column removal rebuilds the table
 
-DuckDB 1.5.1 has a bug where `ALTER TABLE DROP COLUMN` fails inside a transaction even after related indexes are dropped. To work around this, `remove_field()` always rebuilds the table using `_remake_table` (the same strategy the SQLite backend uses for unsupported operations).
+DuckDB has a bug ([duckdb/duckdb#17015](https://github.com/duckdb/duckdb/issues/17015)) where `ALTER TABLE DROP COLUMN` fails inside a transaction even after related indexes are dropped in the same transaction. DuckDB's catalog still reports the index dependency. To work around this, `remove_field()` always rebuilds the table using `_remake_table` (the same strategy the SQLite backend uses for unsupported operations).
 
 `can_alter_table_drop_column = False`.
 
