@@ -1,3 +1,401 @@
 # django-duckdb
 
-A Django database backend for DuckDB.
+A Django database backend for [DuckDB](https://duckdb.org/) — an embedded analytical database with native support for boolean, UUID, JSON, decimal, date/time types, window functions, CTEs, `RETURNING`, and much more.
+
+## Requirements
+
+- Python 3.12+
+- Django 5.2+
+- duckdb 1.0+
+
+## Installation
+
+```bash
+pip install django-duckdb
+```
+
+Or with [uv](https://github.com/astral-sh/uv):
+
+```bash
+uv add django-duckdb
+```
+
+## Configuration
+
+### In-memory database
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_duckdb.backend",
+        "NAME": ":memory:",
+    }
+}
+```
+
+### File-based database
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_duckdb.backend",
+        "NAME": "/path/to/myproject.duckdb",
+    }
+}
+```
+
+### Recommended project settings
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_duckdb.backend",
+        "NAME": BASE_DIR / "db.duckdb",
+    }
+}
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+USE_TZ = False   # See the timezone section below
+```
+
+## Running migrations
+
+```bash
+python manage.py migrate
+```
+
+Auto-increment fields use DuckDB sequences (`CREATE SEQUENCE` + `DEFAULT nextval('seq')`). Each model with an auto field causes two DDL statements to be emitted: a `CREATE SEQUENCE` followed by the `CREATE TABLE`.
+
+---
+
+## Known limitations and behavioral differences
+
+DuckDB is not a drop-in replacement for PostgreSQL or SQLite. Every place where this backend deviates from standard Django behavior is documented below.
+
+### No foreign key enforcement
+
+**FK constraints are not created at the database level.** Django's application-layer FK validation still works (queryset traversal, `on_delete`, `protect`, etc.), but there is no database-level referential integrity.
+
+**Why:** DuckDB enforces FK constraints strictly and provides no way to temporarily disable them (there is no `PRAGMA foreign_keys = OFF` equivalent). This enforcement prevents Django's `_remake_table` operation — which recreates a table under a temporary name — from completing when other tables reference it. Rather than make schema migrations unreliable, FK constraints are omitted entirely.
+
+```python
+# Application-level traversal still works:
+author = Author.objects.get(pk=1)
+books = author.book_set.all()
+
+# But an invalid FK value does NOT raise DatabaseError at the DB level:
+Book.objects.create(author_id=99999)  # succeeds even if author 99999 doesn't exist
+```
+
+If you need referential integrity, enforce it in your application (e.g. via model `clean()`) or use PostgreSQL.
+
+---
+
+### No savepoints
+
+DuckDB has no `SAVEPOINT` syntax. Nested `transaction.atomic()` calls that would normally create a savepoint instead share the outer transaction. If the inner block raises an exception and the outer block catches it, the **entire outer transaction is rolled back**, not just the inner work.
+
+```python
+with transaction.atomic():       # begins a transaction
+    do_something()
+    try:
+        with transaction.atomic():   # would be a savepoint on Postgres/SQLite
+            may_fail()               # if this raises, the outer tx is gone too
+    except Exception:
+        pass                         # catching the error does not save outer tx
+    do_more()                        # this runs but may find an empty DB
+```
+
+`transaction.atomic(savepoint=False)` is the explicit way to opt into this behavior on other backends. On DuckDB it is always the case for nested blocks.
+
+---
+
+### No SELECT FOR UPDATE
+
+`queryset.select_for_update()` raises `NotSupportedError`. DuckDB is an embedded database with no concurrent-writer model, so row-level locking does not apply.
+
+---
+
+### Timezones and aware datetimes
+
+DuckDB stores `TIMESTAMP` without timezone information. The backend does **not** convert between timezones at the database level, matching the SQLite backend's approach.
+
+**Consequences:**
+
+- `USE_TZ = True` is accepted by Django but `__date` lookups and `TruncDate` will not shift values according to `TIME_ZONE` — they always use the literal stored value.
+- Storing a timezone-aware `datetime` strips the timezone info; reading it back returns a naive `datetime`.
+- `DateFunctionWithTimeZoneTests` are all skipped.
+
+**Recommendation:** Use `USE_TZ = False`. If you need timezone-correct date arithmetic, do it in Python before writing to the database.
+
+---
+
+### Transaction error recovery
+
+When a SQL statement fails inside a DuckDB transaction, DuckDB **automatically rolls back the transaction** and returns to autocommit mode. PostgreSQL instead keeps the transaction open in an error state until you issue a `ROLLBACK`.
+
+This backend silently rolls back and resumes rather than letting Django raise `TransactionManagementError` ("You can't execute queries until the end of the 'atomic' block"). Code that catches an exception inside `atomic()` and continues querying will find a new, empty transaction rather than the broken one.
+
+```python
+with transaction.atomic():
+    Model.objects.create(value="good")
+    try:
+        Model.objects.create(value=None)  # violates NOT NULL
+    except IntegrityError:
+        pass
+    # On Postgres: TransactionManagementError is raised here.
+    # On DuckDB:   a new transaction started; the "good" row was lost.
+    Model.objects.create(value="also good")  # succeeds, but first row is gone
+```
+
+---
+
+### NOW() is frozen at transaction start time
+
+`django.db.models.functions.Now()` maps to DuckDB's `NOW()` / `CURRENT_TIMESTAMP`, which returns the **transaction start time** — the same value for every statement in the same transaction. PostgreSQL has `STATEMENT_TIMESTAMP()` which advances per statement; DuckDB has no equivalent.
+
+Code that calls `Now()` twice in the same atomic block and expects the second value to be greater than the first will see equal values.
+
+---
+
+### Auto-increment via sequences
+
+Auto fields use DuckDB sequences rather than an `IDENTITY` column type:
+
+```sql
+CREATE SEQUENCE "myapp_mymodel_id_seq";
+CREATE TABLE "myapp_mymodel" (
+    "id" bigint DEFAULT nextval('myapp_mymodel_id_seq') NOT NULL PRIMARY KEY,
+    ...
+);
+```
+
+**Consequences:**
+
+- `manage.py sqlmigrate` output starts with `CREATE SEQUENCE` before `CREATE TABLE`.
+- **Sequences cannot be reset after `flush`.** `manage.py flush` deletes all rows but post-flush PKs continue from the last sequence value rather than restarting at 1. `ALTER SEQUENCE … RESTART` is not yet implemented in DuckDB, and `DROP SEQUENCE CASCADE` would also drop the referencing table. `supports_sequence_reset = False`.
+- `connection.ops.last_insert_id()` relies on `RETURNING id` (via `can_return_columns_from_insert`), not `cursor.lastrowid`.
+
+---
+
+### Column removal rebuilds the table
+
+DuckDB 1.5.1 has a bug where `ALTER TABLE DROP COLUMN` fails inside a transaction even after related indexes are dropped. To work around this, `remove_field()` always rebuilds the table using `_remake_table` (the same strategy the SQLite backend uses for unsupported operations).
+
+`can_alter_table_drop_column = False`.
+
+Dropping a column is slower than on PostgreSQL: a new table is created, all data is copied, and the old table is dropped. For large tables this is a significant operation.
+
+---
+
+### No partial indexes
+
+`supports_partial_indexes = False`. Adding a `condition=` argument to `Meta.indexes` raises `NotSupportedError`.
+
+---
+
+### LIKE is case-sensitive
+
+DuckDB's `LIKE` is case-sensitive. The `icontains`, `istartswith`, and `iendswith` lookups use DuckDB's `ILIKE` operator instead, which works correctly.
+
+`has_case_insensitive_like = False`.
+
+---
+
+### No regex backreferences
+
+DuckDB uses the RE2 regex engine, which does not support backreferences (`\1`, `\2`, …), lookahead, or lookbehind assertions. The `__regex` and `__iregex` lookups will raise an error or silently mismatch if the pattern uses these features.
+
+`supports_regex_backreferencing = False`.
+
+---
+
+### JSON field behavior
+
+JSON fields use DuckDB's native `JSON` type. Most lookups work, with the following caveats:
+
+**Extraction always returns VARCHAR, not native types.** `json_extract_string()` returns a string for every value. Filtering on a JSON numeric value or ordering by one uses lexicographic (string) ordering rather than numeric ordering.
+
+```python
+# Works correctly:
+MyModel.objects.filter(data__name="Alice")
+
+# May produce wrong results for numeric JSON values:
+MyModel.objects.filter(data__count__gt=5)  # compares strings: "9" > "10" is True
+MyModel.objects.order_by("data__score")    # lexicographic order
+```
+
+**`__contains` is not supported.** DuckDB has no equivalent of PostgreSQL's `@>` JSON containment operator. `queryset.filter(data__contains={"key": "value"})` raises `NotSupportedError`. `supports_json_field_contains = False`.
+
+**CASE WHEN for JSON null.** Filtering `field__key=None` is handled via a `CASE WHEN json_type(...) = 'NULL' THEN 'null' ...` expression. Updating a JSON field where a key is null inside a `Case/When` expression is not fully supported.
+
+---
+
+### Decimal arithmetic returns float
+
+DuckDB returns `DOUBLE` (Python `float`) when a `DECIMAL` column is involved in arithmetic with an integer. Code that annotates with decimal expressions and then compares to `Decimal` objects may encounter floating-point imprecision.
+
+```python
+# May return float 3.3333333333333335 instead of Decimal("3.33"):
+Product.objects.annotate(unit=F("total_price") / 3).first().unit
+```
+
+---
+
+### ON CONFLICT requires a composite unique constraint
+
+`bulk_create(..., update_conflicts=True, unique_fields=["a", "b"])` generates `ON CONFLICT (a, b) DO UPDATE SET ...`. DuckDB requires that the listed columns form a **single composite unique constraint or index**. Two separate single-column unique constraints on `a` and `b` do not satisfy this requirement.
+
+```python
+class MyModel(models.Model):
+    a = models.IntegerField(unique=True)   # separate unique constraint
+    b = models.IntegerField(unique=True)   # separate unique constraint
+
+# Fails on DuckDB — there is no composite unique constraint on (a, b):
+MyModel.objects.bulk_create(objs, update_conflicts=True,
+                             unique_fields=["a", "b"], update_fields=["c"])
+
+# Fix: add a composite constraint:
+class Meta:
+    constraints = [UniqueConstraint(fields=["a", "b"], name="mymodel_a_b_uniq")]
+```
+
+---
+
+### Stored generated columns not supported
+
+DuckDB 1.x supports `VIRTUAL` generated columns but not `STORED` generated columns.
+
+`supports_stored_generated_columns = False`, `supports_virtual_generated_columns = True`.
+
+---
+
+### No database collations
+
+DuckDB does not support database-level or column-level collations. `Meta.ordering` by case-insensitive string fields falls back to byte-order comparison.
+
+---
+
+### Hash functions
+
+DuckDB provides `MD5`, `SHA1`, and `SHA256` but not `SHA224`, `SHA384`, or `SHA512`. Using `django.db.models.functions.SHA224`, `SHA384`, or `SHA512` raises `OperationalError`.
+
+---
+
+### Float-to-string casting
+
+DuckDB formats whole-number floats with a trailing decimal point: `4.0` → `'4.0'`. PostgreSQL formats the same value as `'4'`. Code that converts a float annotation to a string and compares to an integer-formatted string will see a discrepancy.
+
+---
+
+### Single connection per file
+
+DuckDB allows only one writer connection per file at a time. `test_db_allows_multiple_connections = False`. Configuring two `DATABASES` entries pointing to the same `.duckdb` file will cause the second connection to block or fail.
+
+---
+
+### `BEGIN` does not appear in the query log
+
+The backend calls `connection.begin()` via the DuckDB native Python API rather than executing a `BEGIN` SQL statement. As a result:
+
+- `BEGIN` is absent from `connection.queries` (even with `DEBUG = True`).
+- `assertNumQueries(N)` counts INSERT/SELECT/COMMIT but not BEGIN; tests that count BEGIN explicitly will see N−1.
+- `manage.py` `--verbosity=3` SQL output will not show `BEGIN`.
+
+---
+
+### Schema introspection limitations
+
+DuckDB does not preserve column lengths in its catalog views. `inspectdb` and schema introspection return less specific types:
+
+| Django field type | Introspected as |
+|---|---|
+| `CharField(max_length=N)` | `TextField` |
+| `CharField(max_length=None)` | `TextField` |
+| `SlugField`, `EmailField`, `URLField`, `FileField`, `FilePathField` | `TextField` |
+| `GenericIPAddressField` | `TextField` |
+| `AutoField` | `IntegerField` |
+| `BigAutoField` | `BigIntegerField` |
+| `SmallAutoField` | `SmallIntegerField` |
+| `PositiveIntegerField` | `IntegerField` |
+| `PositiveBigIntegerField` | `BigIntegerField` |
+| `PositiveSmallIntegerField` | `SmallIntegerField` |
+| `DurationField` | `BigIntegerField` |
+
+Additional introspection limitations:
+
+- **No FK detection:** `inspectdb` shows foreign-key columns as plain integer fields because no FK constraints exist at the DB level.
+- **CHECK constraint names not preserved:** DuckDB auto-generates names like `{table}_{col}_check`; user-specified names are discarded.
+- **UNIQUE constraint names not preserved:** DuckDB may merge or rename unique constraints.
+- **No index ordering:** The catalog does not expose ASC/DESC per index column. `supports_index_column_ordering = False`.
+
+---
+
+## Emulated features
+
+The following Django features work but are implemented differently from a native SQL database:
+
+| Feature | Implementation |
+|---|---|
+| Auto-increment PK | `CREATE SEQUENCE` + `DEFAULT nextval('seq')` |
+| `DurationField` | Stored as `BIGINT` microseconds; converted in Python |
+| `BinaryField` | Stored as DuckDB `BLOB` |
+| JSON null lookups | `CASE WHEN json_type(...) = 'NULL' THEN 'null' END` |
+| JSON key lookups | `json_extract_string(col, '$.key')` — returns VARCHAR |
+| `__iexact`, `__icontains` etc. | Use `ILIKE` (DuckDB native) |
+| `__regex`, `__iregex` | `regexp_matches(col, pat)` via RE2 (no backreferences) |
+| Bitwise XOR (`^`) | `xor(a, b)` (DuckDB uses `^` for power) |
+| Power (`**`) | `a ^ b` (DuckDB syntax) |
+| `LIMIT … OFFSET` with no limit | `OFFSET N` only (DuckDB rejects `LIMIT -1`) |
+
+---
+
+## Supported features summary
+
+| Feature | Status |
+|---|---|
+| `transaction.atomic()` | Supported (no savepoints) |
+| DDL rollback | Supported |
+| Savepoints | **Not supported** |
+| Foreign key DB constraints | **Not supported** (app-layer only) |
+| `select_for_update()` | **Not supported** |
+| `RETURNING` (insert / bulk insert) | Supported |
+| `ON CONFLICT` (upsert) | Supported (composite unique target required) |
+| Window functions / `OVER` | Supported |
+| `DISTINCT ON` | Supported |
+| Aggregate `FILTER` clause | Supported |
+| `JSONField` | Supported (VARCHAR extraction, no `__contains`) |
+| `UUIDField` | Supported (native type) |
+| `BooleanField` | Supported (native type) |
+| `DecimalField` | Supported (division may return float) |
+| `DurationField` | Emulated (BIGINT microseconds) |
+| Partial indexes | **Not supported** |
+| Stored generated columns | **Not supported** |
+| Virtual generated columns | Supported |
+| Database collations | **Not supported** |
+| Timezone-aware datetimes | **Not supported** (naive only) |
+| Regex backreferences | **Not supported** (RE2 engine) |
+| SHA224 / SHA384 / SHA512 | **Not supported** |
+| Sequence reset after flush | **Not supported** |
+| `inspectdb` FK detection | **Not supported** |
+| VARCHAR(n) length in catalog | **Not supported** |
+| `assertNumQueries` counts BEGIN | **Not supported** |
+
+---
+
+## Running Django's test suite
+
+The repository ships a test runner that clones the matching Django source and executes the official test suite:
+
+```bash
+# Single module
+uv run python runtests.py --settings=tests.test_settings_duckdb basic
+
+# Multiple modules
+uv run python runtests.py --settings=tests.test_settings_duckdb \
+    basic queries lookup migrations schema aggregation model_fields
+
+# Compare against SQLite baseline
+uv run python runtests.py --settings=tests.test_settings_sqlite basic
+uv run python runtests.py --settings=tests.test_settings_duckdb basic
+```
