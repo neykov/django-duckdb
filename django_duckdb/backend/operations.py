@@ -69,6 +69,71 @@ class DatabaseOperations(BaseDatabaseOperations):
                 "underscores are allowed." % lookup_type
             )
 
+    def _prepare_duckdb_tzname(self, tzname):
+        """
+        Translate Django's internal timezone name to a form DuckDB accepts.
+
+        Django uses three representations depending on the timezone object type:
+          - Named IANA string   'America/New_York' → pass through unchanged
+          - Etc/GMT delta       'Etc/GMT+10' → _get_timezone_name returns '-10'
+          - datetime.timezone   timedelta(hours=5) → returns 'UTC+05:00'
+
+        DuckDB's AT TIME ZONE accepts IANA names and Etc/GMT±N (integer hours
+        only). Sub-hour fixed offsets (e.g. UTC+05:30) fall back to an INTERVAL
+        expression in minutes, which avoids the unsupported format.
+
+        Returns (mode, value):
+          mode='atz'      → emit: sql AT TIME ZONE 'value'
+          mode='interval' → emit: sql + INTERVAL 'value minutes'
+                            (value is a signed integer string of total minutes)
+        """
+        from django.db.backends.utils import split_tzname_delta
+
+        tz, sign, offset = split_tzname_delta(tzname)
+        if not offset:
+            # Plain IANA name — DuckDB supports it directly via ICU.
+            return ("atz", tzname)
+
+        # Parse hours and minutes from the offset string (e.g. '10:00', '04:43').
+        parts = offset.split(":")
+        hours = int(parts[0])
+        mins = int(parts[1]) if len(parts) > 1 else 0
+
+        if mins == 0:
+            # Integer-hour offset → convert to Etc/GMT format with POSIX sign
+            # reversal (Etc/GMT+N = UTC-N, Etc/GMT-N = UTC+N).
+            # Django sign '+' = UTC ahead = Etc/GMT-N in POSIX.
+            # Django sign '-' = UTC behind = Etc/GMT+N in POSIX.
+            posix_sign = "-" if sign == "+" else "+"
+            return ("atz", f"Etc/GMT{posix_sign}{hours}")
+
+        # Sub-hour offset: use INTERVAL arithmetic (DuckDB has no Etc/GMT±H:M).
+        total_mins = hours * 60 + mins
+        if sign == "-":
+            total_mins = -total_mins
+        return ("interval", str(total_mins))
+
+    def _shift_to_tz_sql(self, sql, tzname):
+        """
+        Wrap *sql* (a UTC-naive TIMESTAMP) to produce naive local time in
+        *tzname*.  Returns *sql* unchanged when *tzname* is falsy or USE_TZ
+        is False.
+
+        For named IANA zones (America/New_York, Etc/GMT+10 …) uses DuckDB's
+        AT TIME ZONE via the bundled ICU extension.  For sub-hour fixed offsets
+        (datetime.timezone objects) uses INTERVAL arithmetic instead, since
+        DuckDB's AT TIME ZONE does not accept UTC+HH:MM style strings.
+        """
+        if not tzname or not settings.USE_TZ:
+            return sql
+        mode, val = self._prepare_duckdb_tzname(tzname)
+        if mode == "atz":
+            safe_val = val.replace("'", "''")
+            return f"(({sql}) AT TIME ZONE 'UTC' AT TIME ZONE '{safe_val}')"
+        else:
+            total_mins = int(val)
+            return f"(({sql}) + INTERVAL '{total_mins} minutes')"
+
     def date_extract_sql(self, lookup_type, sql, params):
         self._validate_lookup_type(lookup_type)
         if lookup_type == "week_day":
@@ -84,23 +149,51 @@ class DatabaseOperations(BaseDatabaseOperations):
         return f"EXTRACT('{lookup_type}' FROM ({sql}))::INTEGER", params
 
     def datetime_extract_sql(self, lookup_type, sql, params, tzname=None):
-        # Identical logic to date_extract_sql — DuckDB EXTRACT works on both.
+        # Shift from UTC to the target timezone before extracting so that, for
+        # example, ExtractHour(..., tzinfo=ZoneInfo('America/New_York')) returns
+        # the hour in New York local time rather than in UTC.
+        sql = self._shift_to_tz_sql(sql, tzname)
         return self.date_extract_sql(lookup_type, sql, params)
 
     def date_trunc_sql(self, lookup_type, sql, params, tzname=None):
         self._validate_lookup_type(lookup_type)
+        if tzname and settings.USE_TZ:
+            # When a TIMESTAMP input is truncated to a DateField with an explicit
+            # timezone, shift to local time first so the resulting date reflects
+            # the local calendar date rather than the UTC calendar date.
+            sql = self._shift_to_tz_sql(sql, tzname)
         return f"DATE_TRUNC('{lookup_type}', ({sql}))::DATE", params
 
     def datetime_trunc_sql(self, lookup_type, sql, params, tzname=None):
         self._validate_lookup_type(lookup_type)
+        if tzname and settings.USE_TZ:
+            # Truncation must happen in local time so that, e.g., TruncDay in
+            # America/New_York yields midnight New York time, not UTC midnight.
+            #
+            # We shift the UTC-naive value to the target local time, truncate
+            # there, and return the naive local result.  We do NOT shift back to
+            # UTC because Django's TruncBase.convert_value (a field_converter
+            # that runs after our backend converters) strips the UTC marker our
+            # convert_datetimefield_value adds and then re-attaches the correct
+            # local timezone.  This is the same pattern as the PostgreSQL backend.
+            local_sql = self._shift_to_tz_sql(sql, tzname)
+            return f"DATE_TRUNC('{lookup_type}', {local_sql})", params
         return f"DATE_TRUNC('{lookup_type}', ({sql}))", params
 
     def time_trunc_sql(self, lookup_type, sql, params, tzname=None):
-        # DuckDB cannot DATE_TRUNC a TIME column directly.  The input may be
-        # either a TIMESTAMP (TruncHour with output_field=TimeField) or a TIME.
-        # Use TRY_CAST: if the value can be cast to TIMESTAMP directly (it is
-        # already a TIMESTAMP) use it as-is; otherwise fall back to prepending
-        # a fixed date string so a TIME value becomes a parseable TIMESTAMP.
+        if tzname and settings.USE_TZ:
+            # When truncating a TIMESTAMP input to a TimeField with an explicit
+            # timezone, shift to local time first so the result reflects the
+            # local time of day rather than the UTC time of day.
+            # After the shift the value is always a naive TIMESTAMP, so the
+            # COALESCE / TRY_CAST fallback for bare TIME columns is not needed.
+            local_sql = self._shift_to_tz_sql(sql, tzname)
+            return f"DATE_TRUNC('{lookup_type}', ({local_sql}))::TIME", params
+
+        # No timezone: the input may be either a TIMESTAMP or a bare TIME.
+        # DuckDB cannot DATE_TRUNC a TIME column directly.  Use TRY_CAST: if
+        # the value is already a TIMESTAMP use it as-is; otherwise prepend a
+        # fixed date so a TIME value becomes a parseable TIMESTAMP.
         return (
             f"DATE_TRUNC('{lookup_type}', COALESCE("
             f"TRY_CAST(({sql}) AS TIMESTAMP), "
@@ -110,9 +203,15 @@ class DatabaseOperations(BaseDatabaseOperations):
         )
 
     def datetime_cast_date_sql(self, sql, params, tzname=None):
+        # For __date lookups, shift to the target timezone before casting so
+        # that a UTC timestamp at 2024-01-16 03:00 correctly maps to the local
+        # date 2024-01-15 in timezones behind UTC.
+        sql = self._shift_to_tz_sql(sql, tzname)
         return f"({sql})::DATE", params
 
     def datetime_cast_time_sql(self, sql, params, tzname=None):
+        # Same timezone shift for __time lookups.
+        sql = self._shift_to_tz_sql(sql, tzname)
         return f"({sql})::TIME", params
 
     # ------------------------------------------------------------------ #
@@ -138,7 +237,13 @@ class DatabaseOperations(BaseDatabaseOperations):
             return None
         if timezone.is_aware(value):
             if settings.USE_TZ:
-                value = timezone.make_naive(value, self.connection.timezone)
+                # Normalise to UTC before stripping the timezone so that the
+                # stored value is always a UTC-naive TIMESTAMP, matching every
+                # other Django backend that supports USE_TZ=True.  Previously
+                # this used connection.timezone (the project TIME_ZONE) which
+                # caused stored values to drift by the project offset and made
+                # timezone-shifted queries produce wrong results.
+                value = timezone.make_naive(value, datetime.timezone.utc)
             else:
                 raise ValueError(
                     "DuckDB backend does not support timezone-aware datetimes "
@@ -166,6 +271,15 @@ class DatabaseOperations(BaseDatabaseOperations):
     def get_db_converters(self, expression):
         converters = super().get_db_converters(expression)
         internal_type = expression.output_field.get_internal_type()
+        if internal_type == "DateTimeField":
+            # Always register the datetime converter.  Two reasons:
+            # 1. USE_TZ=True: DuckDB stores TIMESTAMP as UTC-naive; attach UTC on
+            #    read-back so Django receives timezone-aware datetimes.
+            # 2. USE_TZ=False: DuckDB sometimes promotes a column to TIMESTAMPTZ
+            #    when COALESCE-d with CURRENT_TIMESTAMP (which is TIMESTAMPTZ).
+            #    The resulting Python datetime gains tzinfo even though the
+            #    application expects naive datetimes.  Strip it.
+            converters.append(self.convert_datetimefield_value)
         if internal_type == "DurationField":
             converters.append(self.convert_durationfield_value)
         if internal_type == "BinaryField":
@@ -177,6 +291,22 @@ class DatabaseOperations(BaseDatabaseOperations):
         # backend converters) calls json.loads() on the string.  Adding our
         # own json.loads call here would double-decode: string → dict → crash.
         return converters
+
+    def convert_datetimefield_value(self, value, expression, connection):
+        if value is None or not isinstance(value, datetime.datetime):
+            return value
+        if settings.USE_TZ:
+            # Ensure the value is UTC-aware (DuckDB stores as UTC-naive).
+            if not timezone.is_aware(value):
+                value = timezone.make_aware(value, datetime.timezone.utc)
+        else:
+            # DuckDB may promote TIMESTAMP to TIMESTAMPTZ when COALESCE-d with
+            # CURRENT_TIMESTAMP (which is TIMESTAMPTZ), producing tz-aware values
+            # even in USE_TZ=False mode.  Strip the spurious tzinfo while keeping
+            # the wall-clock digits (replace, not make_naive which shifts to UTC).
+            if timezone.is_aware(value):
+                value = value.replace(tzinfo=None)
+        return value
 
     def convert_jsonfield_value(self, value, expression, connection):
         # Kept for reference but no longer registered in get_db_converters.

@@ -14,8 +14,10 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     uses_savepoints = False
     can_release_savepoints = False
 
-    # Timezones: store naive, convert in Python (same approach as SQLite)
-    supports_timezones = False
+    # Timezones: DuckDB stores TIMESTAMP (UTC-naive) and uses AT TIME ZONE
+    # with IANA names (via the bundled ICU extension) for timezone-shifted
+    # extract, trunc, and date/time cast operations.
+    supports_timezones = True
 
     # PKs / sequences
     supports_unspecified_pk = True
@@ -140,12 +142,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
             "aggregation.tests.AggregateTestCase.test_aggregation_default_expression",
             "aggregation.tests.AggregateTestCase.test_aggregation_default_using_duration_from_database",
         },
-        # These tests expect timezone-aware datetime/time values.  Our backend
-        # does not support timezone-aware values (supports_timezones = False).
-        "DuckDB does not support timezone-aware datetimes": {
-            "aggregation.tests.AggregateTestCase.test_aggregation_default_using_datetime_from_database",
-            "aggregation.tests.AggregateTestCase.test_aggregation_default_using_time_from_database",
-        },
         # DuckDB casts floats to strings with trailing decimals (e.g. 4.0 →
         # '4.0') while the test expects PostgreSQL-style '4' formatting.
         "DuckDB float-to-string cast includes trailing decimal": {
@@ -210,45 +206,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
         "DuckDB json_extract_string returns SQL NULL for JSON null values": {
             "expressions.tests.BasicExpressionsTests.test_update_jsonfield_case_when_key_is_null",
         },
-        # DateFunctionWithTimeZoneTests uses timezone-aware datetimes and
-        # expects timezone conversion in extract/trunc.  DuckDB stores naive
-        # datetimes (supports_timezones=False) so all these tests diverge.
-        "DuckDB does not support timezone-aware datetime extract/trunc": {
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_day_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_func_explicit_timezone_priority",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_func_with_timezone",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_func_with_timezone_minus_no_offset",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_hour_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_iso_weekday_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_iso_year_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_iso_year_func_boundaries",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_minute_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_month_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_quarter_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_quarter_func_boundaries",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_second_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_weekday_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_week_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_week_func_boundaries",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_extract_year_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_date_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_day_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_func_with_timezone",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_hour_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_lookup_name_sql_injection",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_minute_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_month_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_quarter_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_second_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_time_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_timezone_applied_before_truncation",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_week",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_week_before_1000",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_week_func",
-            "db_functions.datetime.test_extract_trunc.DateFunctionWithTimeZoneTests.test_trunc_year_func",
-        },
         # DuckDB only provides SHA256, not SHA224/SHA384/SHA512.
         "DuckDB does not support SHA224/SHA384/SHA512 hash functions": {
             "db_functions.text.test_sha224.SHA224Tests.test_basic",
@@ -312,12 +269,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
         # DuckDB does not support database collations.
         "DuckDB does not support database collations": {
             "schema.tests.SchemaTests.test_ci_cs_db_collation",
-        },
-        # DuckDB stores TIMESTAMP without timezone info; when Django switches
-        # TIME_ZONE within a test (e.g. to "UTC") it cannot convert the stored
-        # naive datetime to a different date for __date lookups.
-        "DuckDB does not support timezone-based date lookup conversion": {
-            "model_fields.test_datetimefield.DateTimeFieldTests.test_lookup_date_with_use_tz",
         },
         # DuckDB does not preserve VARCHAR(n) length in catalog views so no
         # column has a character_maximum_length; the test expects [30, 30, 254].

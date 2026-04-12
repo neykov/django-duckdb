@@ -55,7 +55,7 @@ DATABASES = {
 }
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
-USE_TZ = False   # See the timezone section below
+USE_TZ = True   # Supported: datetimes stored as UTC, timezone shifts via AT TIME ZONE
 ```
 
 ## Running migrations
@@ -118,15 +118,17 @@ with transaction.atomic():       # begins a transaction
 
 ### Timezones and aware datetimes
 
-DuckDB stores `TIMESTAMP` without timezone information. The backend does **not** convert between timezones at the database level, matching the SQLite backend's approach.
+DuckDB stores `TIMESTAMP` without timezone information, but the backend implements full timezone-aware datetime support using DuckDB's `AT TIME ZONE` operator and its bundled ICU extension (which enables IANA timezone names such as `America/New_York`).
 
-**Consequences:**
+**How it works:**
 
-- `USE_TZ = True` is accepted by Django but `__date` lookups and `TruncDate` will not shift values according to `TIME_ZONE` — they always use the literal stored value.
-- Storing a timezone-aware `datetime` strips the timezone info; reading it back returns a naive `datetime`.
-- `DateFunctionWithTimeZoneTests` are all skipped.
+- Timezone-aware `datetime` values are converted to UTC before storage. Reading them back restores the UTC timezone.
+- `USE_TZ = True` is fully supported: `__date` and `__time` lookups, `TruncDate`, `TruncHour`, and all `Extract*` functions shift values to the correct timezone before operating.
+- `USE_TZ = False` is also supported. Timezone-aware `datetime` objects are rejected with `ValueError` in that mode.
 
-**Recommendation:** Use `USE_TZ = False`. If you need timezone-correct date arithmetic, do it in Python before writing to the database.
+**Requirement:** The ICU extension must be available (it is bundled and auto-loaded in DuckDB 1.x). An `ImproperlyConfigured` error is raised at connection time if `USE_TZ = True` and ICU is absent.
+
+**Remaining limitation:** `TIMESTAMP` columns have no explicit timezone stored in the schema. The backend always interprets stored values as UTC. If you read the database file with another tool that does not apply the same UTC convention, values will appear as naive local times.
 
 ---
 
@@ -373,7 +375,7 @@ The following Django features work but are implemented differently from a native
 | Stored generated columns | **Not supported** |
 | Virtual generated columns | Supported |
 | Database collations | **Not supported** |
-| Timezone-aware datetimes | **Not supported** (naive only) |
+| Timezone-aware datetimes | Supported (`AT TIME ZONE` via ICU; stored as UTC-naive `TIMESTAMP`) |
 | Regex backreferences | **Not supported** (RE2 engine) |
 | SHA224 / SHA384 / SHA512 | **Not supported** |
 | Sequence reset after flush | **Not supported** |

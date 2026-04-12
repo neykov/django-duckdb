@@ -599,7 +599,32 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         return duckdb.connect(**conn_params)
 
     def init_connection_state(self):
-        pass
+        # Always set DuckDB's session timezone to UTC.  DuckDB may inherit the
+        # system/ICU locale timezone (e.g. America/Chicago from en_US locale)
+        # which would cause CURRENT_TIMESTAMP to return local time instead of
+        # UTC.  Django stores timestamps as UTC-naive TIMESTAMP values; all
+        # TIMESTAMPTZ-returning expressions (CURRENT_TIMESTAMP, AT TIME ZONE
+        # results) must be normalised to UTC wall-clock before stripping tzinfo.
+        self.connection.execute("SET TimeZone = 'UTC'")
+
+        # When USE_TZ=True the backend uses DuckDB's AT TIME ZONE with IANA
+        # timezone names (e.g. 'America/New_York').  This requires the ICU
+        # extension, which is bundled with DuckDB 1.x and auto-loaded, but may
+        # be absent in unusual builds.  Fail fast with a clear message.
+        from django.conf import settings as django_settings
+        if getattr(django_settings, "USE_TZ", False):
+            try:
+                self.connection.execute(
+                    "SELECT TIMESTAMP '2000-01-01 00:00:00'"
+                    " AT TIME ZONE 'UTC' AT TIME ZONE 'UTC'"
+                )
+            except Exception:
+                raise ImproperlyConfigured(
+                    "DuckDB's ICU extension is required for USE_TZ=True "
+                    "(it enables named IANA timezone support via AT TIME ZONE). "
+                    "The extension is bundled with DuckDB 1.x and should load "
+                    "automatically. Check your DuckDB installation."
+                )
 
     @async_unsafe
     def create_cursor(self, name=None):
