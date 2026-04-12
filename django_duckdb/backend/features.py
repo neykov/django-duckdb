@@ -80,6 +80,12 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     supports_temporal_subtraction = True
     supports_cast_with_precision = True
 
+    # DuckDB's GREATEST/LEAST ignore NULL arguments and return the non-null
+    # result (same behaviour as PostgreSQL).  Django's test suite has two
+    # mutually exclusive tests gated on this flag: test_ignores_null
+    # (@skipUnlessDBFeature) and test_propagates_null (@skipIfDBFeature).
+    greatest_least_ignores_nulls = True
+
     # Misc
     supports_default_keyword_in_insert = True
     supports_unlimited_charfield = True

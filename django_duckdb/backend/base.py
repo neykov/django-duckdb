@@ -259,38 +259,6 @@ def _patch_cast_for_duckdb():
 _patch_cast_for_duckdb()
 
 
-def _patch_greatest_least_for_duckdb():
-    """
-    DuckDB's GREATEST/LEAST ignore NULL arguments (like MySQL).  Django's
-    test suite (and most backends) expect NULL propagation: if any argument
-    is NULL the result should be NULL.  Wrap with a CASE expression that
-    short-circuits to NULL when any argument IS NULL.
-    """
-    from django.db.models.functions.comparison import Greatest, Least
-
-    def _make_null_propagating(cls):
-        def _as_duckdb(self, compiler, connection, **extra_context):
-            exprs = self.get_source_expressions()
-            compiled = [compiler.compile(e) for e in exprs]
-            sqls = [s for s, _ in compiled]
-            params = [p for _, p in compiled]
-            flat_params = [p for sub in params for p in sub]
-            null_check = " OR ".join("(%s) IS NULL" % s for s in sqls)
-            args = ", ".join(sqls)
-            sql = "CASE WHEN %s THEN NULL ELSE %s(%s) END" % (
-                null_check, cls.function, args
-            )
-            return sql, flat_params + flat_params  # args duplicated in CASE + call
-        if not hasattr(cls, "as_duckdb"):
-            cls.as_duckdb = _as_duckdb
-
-    _make_null_propagating(Greatest)
-    _make_null_propagating(Least)
-
-
-_patch_greatest_least_for_duckdb()
-
-
 # Regex that matches %s (parameter placeholder) and %% (escaped percent).
 _PARAM_RE = re.compile(r"%%|%s")
 
