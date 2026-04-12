@@ -1,4 +1,6 @@
+from django.db import DatabaseError
 from django.db.backends.base.introspection import BaseDatabaseIntrospection, FieldInfo, TableInfo
+from django.db.models import Index
 
 
 class DatabaseIntrospection(BaseDatabaseIntrospection):
@@ -78,6 +80,18 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             [table_name],
         )
         rows = cursor.fetchall()
+        if not rows:
+            # information_schema.columns returns empty when table doesn't exist.
+            # Raise DatabaseError so callers (e.g. tests) get a clear signal.
+            cursor.execute(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_schema = 'main' AND table_name = ?",
+                [table_name],
+            )
+            if cursor.fetchone()[0] == 0:
+                raise DatabaseError(
+                    "Table '%s' does not exist in schema 'main'." % table_name
+                )
         # Fetch actual column values to determine display sizes.
         field_map = {col[0]: col for col in rows}
         return [
@@ -143,48 +157,75 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
     def get_constraints(self, cursor, table_name):
         constraints = {}
 
-        # --- named constraints from information_schema ---
-        cursor.execute(
-            "SELECT tc.constraint_name, tc.constraint_type, "
-            "       kcu.column_name "
-            "FROM information_schema.table_constraints tc "
-            "LEFT JOIN information_schema.key_column_usage kcu "
-            "  ON tc.constraint_name = kcu.constraint_name "
-            "  AND kcu.table_schema = 'main' "
-            "WHERE tc.table_schema = 'main' AND tc.table_name = ? "
-            "ORDER BY tc.constraint_name, kcu.ordinal_position",
-            [table_name],
-        )
-        for name, kind, col in cursor.fetchall():
-            if name not in constraints:
-                constraints[name] = {
-                    "columns": [],
-                    "primary_key": kind == "PRIMARY KEY",
-                    "unique": kind in ("PRIMARY KEY", "UNIQUE"),
-                    "foreign_key": None,
-                    "check": kind == "CHECK",
-                    "index": False,
-                    "definition": None,
-                    "options": None,
-                }
-            if col:
-                constraints[name]["columns"].append(col)
-
-        # --- FK targets ---
-        cursor.execute(
-            "SELECT kcu.constraint_name, ccu.table_name, ccu.column_name "
-            "FROM information_schema.referential_constraints rc "
-            "JOIN information_schema.key_column_usage kcu "
-            "  ON rc.constraint_name = kcu.constraint_name "
-            "  AND kcu.table_schema = 'main' "
-            "JOIN information_schema.constraint_column_usage ccu "
-            "  ON rc.unique_constraint_name = ccu.constraint_name "
-            "WHERE kcu.table_name = ?",
-            [table_name],
-        )
-        for name, ref_table, ref_col in cursor.fetchall():
-            if name in constraints:
-                constraints[name]["foreign_key"] = (ref_table, ref_col)
+        # --- Use duckdb_constraints() for accurate column lists (including CHECK) ---
+        # information_schema.key_column_usage only covers PK/UNIQUE/FK, not CHECK.
+        # duckdb_constraints() provides constraint_column_names for all types.
+        try:
+            cursor.execute(
+                "SELECT constraint_name, constraint_type, "
+                "       constraint_column_names, referenced_table, "
+                "       referenced_column_names "
+                "FROM duckdb_constraints() "
+                "WHERE schema_name = 'main' AND table_name = ?",
+                [table_name],
+            )
+            for (
+                name, kind, col_names, ref_table, ref_col_names
+            ) in cursor.fetchall():
+                if name is None:
+                    continue
+                # Skip internal NOT NULL constraints — these are represented
+                # as null_ok=False in get_table_description, not as named
+                # constraints that Django needs to track.
+                if kind == "NOT NULL":
+                    continue
+                if name not in constraints:
+                    constraints[name] = {
+                        "columns": list(col_names) if col_names else [],
+                        "primary_key": kind == "PRIMARY KEY",
+                        "unique": kind in ("PRIMARY KEY", "UNIQUE"),
+                        "foreign_key": None,
+                        "check": kind == "CHECK",
+                        "index": False,
+                        "definition": None,
+                        "options": None,
+                        "orders": [],
+                    }
+                    if ref_table and ref_col_names:
+                        # FK: take the first referenced column (Django expects
+                        # a single (table, column) pair per FK constraint name).
+                        constraints[name]["foreign_key"] = (
+                            ref_table, ref_col_names[0]
+                        )
+        except Exception:
+            # duckdb_constraints() may not be available; fall back to
+            # information_schema (no column info for CHECK constraints).
+            cursor.execute(
+                "SELECT tc.constraint_name, tc.constraint_type, "
+                "       kcu.column_name "
+                "FROM information_schema.table_constraints tc "
+                "LEFT JOIN information_schema.key_column_usage kcu "
+                "  ON tc.constraint_name = kcu.constraint_name "
+                "  AND kcu.table_schema = 'main' "
+                "WHERE tc.table_schema = 'main' AND tc.table_name = ? "
+                "ORDER BY tc.constraint_name, kcu.ordinal_position",
+                [table_name],
+            )
+            for name, kind, col in cursor.fetchall():
+                if name not in constraints:
+                    constraints[name] = {
+                        "columns": [],
+                        "primary_key": kind == "PRIMARY KEY",
+                        "unique": kind in ("PRIMARY KEY", "UNIQUE"),
+                        "foreign_key": None,
+                        "check": kind == "CHECK",
+                        "index": False,
+                        "definition": None,
+                        "options": None,
+                        "orders": [],
+                    }
+                if col:
+                    constraints[name]["columns"].append(col)
 
         # --- indexes ---
         # duckdb_indexes() has no column_name column; column information is
@@ -202,7 +243,26 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                 if expressions:
                     inner = expressions.strip()
                     if inner.startswith("[") and inner.endswith("]"):
-                        cols = [c.strip() for c in inner[1:-1].split(",") if c.strip()]
+                        # DuckDB encodes column names in the expressions string
+                        # with optional quoting, e.g. '['"name"', age]'.
+                        # Parse each element: strip whitespace, then strip
+                        # surrounding single-quotes (SQL literal quoting) and
+                        # double-quotes (identifier quoting).  Skip expressions
+                        # that look like function calls (contain parentheses) —
+                        # those are functional index expressions, not plain cols.
+                        raw_parts = inner[1:-1].split(",")
+                        cols = []
+                        for part in raw_parts:
+                            part = part.strip()
+                            if not part:
+                                continue
+                            # Strip surrounding single-quotes first
+                            if part.startswith("'") and part.endswith("'"):
+                                part = part[1:-1]
+                            # Strip surrounding double-quotes (plain identifiers)
+                            if part.startswith('"') and part.endswith('"'):
+                                part = part[1:-1]
+                            cols.append(part)
                 if idx_name not in constraints:
                     constraints[idx_name] = {
                         "columns": cols,
@@ -213,6 +273,11 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                         "index": True,
                         "definition": None,
                         "options": None,
+                        # DuckDB's catalog does not expose per-column ordering;
+                        # return an empty list (Django requires the key to exist).
+                        "orders": [],
+                        # DuckDB only supports B-Tree indexes.
+                        "type": Index.suffix,
                     }
                 else:
                     # Merge columns into existing entry (e.g., already added

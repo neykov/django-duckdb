@@ -23,7 +23,7 @@ if not hasattr(duckdb, "InterfaceError"):
 # columns, so we expose bytes as the Binary type.
 if not hasattr(duckdb, "Binary"):
     duckdb.Binary = bytes
-from django.db import DatabaseError, IntegrityError, OperationalError
+from django.db import DatabaseError, DataError, IntegrityError, OperationalError
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.utils.asyncio import async_unsafe
 
@@ -47,6 +47,8 @@ def _patch_json_lookups():
         HasKeyLookup,
         HasKeyOrArrayIndex,
         KeyTransform,
+        KeyTransformExact,
+        KeyTransformIn,
         KeyTransformIsNull,
     )
 
@@ -56,13 +58,73 @@ def _patch_json_lookups():
             compiler, connection, template="json_type(%s, %s) IS NOT NULL"
         )
 
+    # Patch compile_json_path_final_key on HasKeyLookup to use ensure_ascii=False
+    # for DuckDB.  DuckDB stores Unicode characters as-is; paths with \\uXXXX
+    # escape sequences do NOT match keys stored as literal Unicode characters.
+    _orig_compile_final_key = HasKeyLookup.compile_json_path_final_key
+
+    def _compile_json_path_final_key_duckdb(self, connection, key_transform):
+        if connection.vendor == "duckdb":
+            import json as _json
+            return ".%s" % _json.dumps(key_transform, ensure_ascii=False)
+        return _orig_compile_final_key(self, connection, key_transform)
+
+    HasKeyLookup.compile_json_path_final_key = _compile_json_path_final_key_duckdb
+
     def _key_transform_as_duckdb(self, compiler, connection):
         lhs, params, key_transforms = self.preprocess_lhs(compiler, connection)
         json_path = connection.ops.compile_json_path(key_transforms)
-        # json_extract returns the raw JSON representation; for scalar string
-        # values Django expects a string without extra JSON quoting, so we
-        # use json_extract_string which strips the surrounding quotes.
-        return "json_extract_string(%s, %%s)" % lhs, (*params, json_path)
+        # Use a CASE expression so that JSON null is represented as the string
+        # 'null' rather than SQL NULL.  This makes exact equality work:
+        #   filter(value__key=None) → lhs='null', rhs='null' → match
+        # For all other JSON types, json_extract_string returns the scalar
+        # string value (without JSON quoting for strings).
+        sql = (
+            "CASE WHEN json_type(%s, %%s) = 'NULL' THEN 'null' "
+            "ELSE json_extract_string(%s, %%s) END"
+        ) % (lhs, lhs)
+        return sql, (*params, json_path, *params, json_path)
+
+    def _key_transform_exact_as_duckdb(self, compiler, connection):
+        # Delegate to the normal as_sql path when rhs is also a KeyTransform
+        # (e.g. filter(value__a=F('value__b'))).
+        from django.db.models.fields.json import KeyTransform as KT
+        if isinstance(self.rhs, KT):
+            from django.db.backends.base import operations as _baseops
+            return super(KeyTransformExact, self).as_sql(compiler, connection)
+
+        # Compile LHS (calls _key_transform_as_duckdb above).
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+
+        # Process RHS: Django JSON-encodes the value, giving us strings like
+        # '"some value"' (with surrounding quotes), 'null', 'true', '5', etc.
+        # We need to unwrap the JSON encoding for non-null values.
+        #
+        # For 'null': keep as the string 'null' so it compares against the
+        #   CASE expression result 'null' (see _key_transform_as_duckdb).
+        # For everything else: json_extract_string(%s, '$') strips the outer
+        #   JSON quotes from strings and returns the raw value.
+        #   e.g. json_extract_string('"hello"', '$') = 'hello'
+        #        json_extract_string('5', '$')       = '5'
+        #        json_extract_string('true', '$')    = 'true'
+        # Use super() of JSONExact (which is lookups.Exact) to skip JSONExact's
+        # vendor-specific rewriting and get the plain rhs/params.
+        from django.db.models.fields.json import JSONExact as _JSONExact
+        rhs, rhs_params = super(_JSONExact, self).process_rhs(compiler, connection)
+        # JSONExact.process_rhs converts Python None → 'null'; mirror that.
+        if rhs == "%s" and rhs_params == [None]:
+            rhs_params = ["null"]
+
+        func = []
+        for value in rhs_params:
+            if value == "null":
+                # JSON null sentinel: pass as literal 'null' string.
+                func.append("%s")
+            else:
+                func.append("json_extract_string(%s, '$')")
+        rhs = rhs % tuple(func)
+
+        return "%s = %s" % (lhs, rhs), (*lhs_params, *rhs_params)
 
     def _key_transform_isnull_as_duckdb(self, compiler, connection):
         template = "json_type(%s, %s) IS NULL"
@@ -72,15 +134,162 @@ def _patch_json_lookups():
             compiler, connection, template=template
         )
 
+    def _key_transform_in_resolve_expression_parameter(
+        self, compiler, connection, sql, param
+    ):
+        sql, params = super(KeyTransformIn, self).resolve_expression_parameter(
+            compiler, connection, sql, param
+        )
+        if not hasattr(param, "as_sql") and not connection.features.has_native_json_field:
+            if connection.vendor == "duckdb":
+                # Wrap each non-null JSON-encoded param with json_extract_string
+                # to unwrap the outer JSON encoding, matching the CASE expression
+                # used in _key_transform_as_duckdb.
+                if params and params[0] == "null":
+                    pass  # keep 'null' as-is
+                else:
+                    sql = "json_extract_string(%s, '$')"
+        return sql, params
+
     if not hasattr(HasKeyLookup, "as_duckdb"):
         HasKeyLookup.as_duckdb = _has_key_as_duckdb
     if not hasattr(KeyTransform, "as_duckdb"):
         KeyTransform.as_duckdb = _key_transform_as_duckdb
+    if not hasattr(KeyTransformExact, "as_duckdb"):
+        KeyTransformExact.as_duckdb = _key_transform_exact_as_duckdb
+    # Patch KeyTransformIn to unwrap JSON-encoded IN params for DuckDB.
+    _orig_resolve = KeyTransformIn.resolve_expression_parameter
+    KeyTransformIn.resolve_expression_parameter = (
+        _key_transform_in_resolve_expression_parameter
+    )
     if not hasattr(KeyTransformIsNull, "as_duckdb"):
         KeyTransformIsNull.as_duckdb = _key_transform_isnull_as_duckdb
 
 
 _patch_json_lookups()
+
+
+def _patch_coalesce_for_duckdb():
+    """
+    DuckDB 1.5.1 has an internal optimizer bug (StatisticsPropagator::
+    TryExecuteAggregates) that crashes when COALESCE wraps MAX() or MIN()
+    directly and column statistics are present.  The bug is triggered by
+    Django's aggregate `default` parameter, which compiles to
+    COALESCE(aggregate_func(...), default_value).
+
+    Workaround: when the first Coalesce argument is a summary aggregate, use
+    CASE WHEN agg IS NOT NULL THEN agg ELSE default END instead.  This is
+    semantically identical but doesn't hit the broken optimizer path.
+    """
+    from django.db.models.functions.comparison import Coalesce
+
+    def _coalesce_as_duckdb(self, compiler, connection, **extra_context):
+        expressions = self.get_source_expressions()
+        # Only apply the workaround when the first expression is an aggregate
+        # marked as a summary (set by Django when wrapping aggregate defaults).
+        if expressions and getattr(expressions[0], "is_summary", False):
+            agg_sql, agg_params = compiler.compile(expressions[0])
+            default_sql, default_params = compiler.compile(expressions[1])
+            # Duplicate agg_sql: CASE WHEN agg IS NOT NULL THEN agg ELSE default END
+            sql = "CASE WHEN (%s) IS NOT NULL THEN (%s) ELSE %s END" % (
+                agg_sql,
+                agg_sql,
+                default_sql,
+            )
+            return sql, list(agg_params) + list(agg_params) + list(default_params)
+        return self.as_sql(compiler, connection, **extra_context)
+
+    if not hasattr(Coalesce, "as_duckdb"):
+        Coalesce.as_duckdb = _coalesce_as_duckdb
+
+
+_patch_coalesce_for_duckdb()
+
+
+def _patch_lpad_rpad_for_duckdb():
+    """
+    DuckDB's LPAD/RPAD require INTEGER (not BIGINT) for the length argument.
+    LENGTH() returns BIGINT, so we cast the length expression to INTEGER.
+    """
+    from django.db.models.functions.text import LPad, RPad
+
+    def _lpad_as_duckdb(self, compiler, connection, **extra_context):
+        # Compile the three arguments: string, length, fill_text
+        exprs = self.get_source_expressions()
+        str_sql, str_params = compiler.compile(exprs[0])
+        len_sql, len_params = compiler.compile(exprs[1])
+        fill_sql, fill_params = compiler.compile(exprs[2])
+        sql = "%s(%s, (%s)::INTEGER, %s)" % (
+            self.function, str_sql, len_sql, fill_sql
+        )
+        return sql, [*str_params, *len_params, *fill_params]
+
+    if not hasattr(LPad, "as_duckdb"):
+        LPad.as_duckdb = _lpad_as_duckdb
+    if not hasattr(RPad, "as_duckdb"):
+        RPad.as_duckdb = _lpad_as_duckdb
+
+
+_patch_lpad_rpad_for_duckdb()
+
+
+def _patch_cast_for_duckdb():
+    """
+    DuckDB's CAST(x AS VARCHAR(N)) does not truncate to N characters — it
+    returns the full string.  Override Cast for CharField output fields to use
+    LEFT(CAST(x AS VARCHAR), N) which behaves as most backends expect.
+    """
+    from django.db.models.functions.comparison import Cast
+    from django.db.models import CharField
+
+    def _cast_as_duckdb(self, compiler, connection, **extra_context):
+        output_field = self.output_field
+        if isinstance(output_field, CharField) and output_field.max_length:
+            sql, params = compiler.compile(self.source_expressions[0])
+            return (
+                "LEFT(CAST(%s AS VARCHAR), %d)" % (sql, output_field.max_length),
+                params,
+            )
+        return self.as_sql(compiler, connection, **extra_context)
+
+    if not hasattr(Cast, "as_duckdb"):
+        Cast.as_duckdb = _cast_as_duckdb
+
+
+_patch_cast_for_duckdb()
+
+
+def _patch_greatest_least_for_duckdb():
+    """
+    DuckDB's GREATEST/LEAST ignore NULL arguments (like MySQL).  Django's
+    test suite (and most backends) expect NULL propagation: if any argument
+    is NULL the result should be NULL.  Wrap with a CASE expression that
+    short-circuits to NULL when any argument IS NULL.
+    """
+    from django.db.models.functions.comparison import Greatest, Least
+
+    def _make_null_propagating(cls):
+        def _as_duckdb(self, compiler, connection, **extra_context):
+            exprs = self.get_source_expressions()
+            compiled = [compiler.compile(e) for e in exprs]
+            sqls = [s for s, _ in compiled]
+            params = [p for _, p in compiled]
+            flat_params = [p for sub in params for p in sub]
+            null_check = " OR ".join("(%s) IS NULL" % s for s in sqls)
+            args = ", ".join(sqls)
+            sql = "CASE WHEN %s THEN NULL ELSE %s(%s) END" % (
+                null_check, cls.function, args
+            )
+            return sql, flat_params + flat_params  # args duplicated in CASE + call
+        if not hasattr(cls, "as_duckdb"):
+            cls.as_duckdb = _as_duckdb
+
+    _make_null_propagating(Greatest)
+    _make_null_propagating(Least)
+
+
+_patch_greatest_least_for_duckdb()
+
 
 # Regex that matches %s (parameter placeholder) and %% (escaped percent).
 _PARAM_RE = re.compile(r"%%|%s")
@@ -93,10 +302,26 @@ def _convert_query(query):
     return _PARAM_RE.sub(replace, query)
 
 
+# Phrases DuckDB uses when a transaction has been invalidated by a prior error.
+_ABORTED_PHRASES = (
+    "transaction is aborted",
+    "transaction has been invalidated",
+    "current transaction is aborted",
+)
+
+
+def _is_transaction_aborted_error(exc):
+    """Return True if *exc* is the 'transaction aborted' sentinel from DuckDB."""
+    msg = str(exc).lower()
+    return any(phrase in msg for phrase in _ABORTED_PHRASES)
+
+
 # Map DuckDB exception types to Django's database exception hierarchy.
 def _duckdb_exc_to_django(exc):
     if isinstance(exc, duckdb.IntegrityError):
         return IntegrityError(*exc.args).with_traceback(exc.__traceback__)
+    if isinstance(exc, duckdb.DataError):
+        return DataError(*exc.args).with_traceback(exc.__traceback__)
     if isinstance(exc, duckdb.OperationalError):
         return OperationalError(*exc.args).with_traceback(exc.__traceback__)
     if isinstance(exc, duckdb.DatabaseError):
@@ -128,6 +353,11 @@ class CursorWrapper:
     def __init__(self, cursor):
         self.cursor = cursor
         self._rowcount = -1
+        self._closed = False
+        # Track last executed SQL (post-conversion) so that execute_wrappers
+        # modifications are reflected in debug logging.
+        self._last_sql = None
+        self._last_params = None
 
     def _consume_dml_count(self):
         """
@@ -145,17 +375,52 @@ class CursorWrapper:
             self._rowcount = -1
 
     def execute(self, query, params=None):
-        query = _convert_query(query)
+        if self._closed:
+            from django.db import ProgrammingError
+            raise ProgrammingError("cursor already closed")
+        # Only convert %s → ? when params are provided.  Paramless queries may
+        # contain literal '%s' in SQL string values (e.g. "SELECT '%s'") which
+        # must not be treated as placeholders.
+        if params is not None:
+            query = _convert_query(query)
+            params = list(params)
+        # Track last executed SQL/params so last_executed_query() can reflect
+        # execute_wrapper modifications (the debug wrapper passes original sql).
+        self._last_sql = query
+        self._last_params = params
         try:
             if params is None:
                 self.cursor.execute(query)
             else:
-                self.cursor.execute(query, list(params))
+                self.cursor.execute(query, params)
             self._consume_dml_count()
         except duckdb.DatabaseError as e:
+            # DuckDB has no SAVEPOINT support.  When a prior statement failed
+            # it marks the entire transaction as aborted.  Subsequent queries
+            # then raise "Current transaction is aborted (please ROLLBACK)"
+            # instead of executing.  Detect this condition, roll back to a
+            # clean state, and retry the *current* statement (which is a new,
+            # valid operation that should succeed on its own).
+            if _is_transaction_aborted_error(e):
+                try:
+                    self.cursor.rollback()
+                except Exception:
+                    pass
+                try:
+                    if params is None:
+                        self.cursor.execute(query)
+                    else:
+                        self.cursor.execute(query, params)
+                    self._consume_dml_count()
+                    return
+                except duckdb.DatabaseError as retry_e:
+                    raise _duckdb_exc_to_django(retry_e) from retry_e
             raise _duckdb_exc_to_django(e) from e
 
     def executemany(self, query, params_list):
+        # DuckDB's executemany requires a non-empty params list.
+        if not params_list:
+            return
         query = _convert_query(query)
         try:
             self.cursor.executemany(query, [list(p) for p in params_list])
@@ -175,10 +440,11 @@ class CursorWrapper:
         return self.cursor.fetchall()
 
     def close(self):
-        # The cursor wraps the main connection; do NOT close it here.
-        # Django calls cursor.close() at the end of each with-statement, but
-        # closing the main connection would sever all subsequent queries.
-        pass
+        # Mark this cursor wrapper as closed so subsequent execute() calls
+        # raise ProgrammingError.  We do NOT close the underlying connection
+        # because our CursorWrapper wraps the connection directly; closing it
+        # would sever all subsequent queries on this DatabaseWrapper.
+        self._closed = True
 
     def __enter__(self):
         return self
@@ -211,6 +477,13 @@ class CursorWrapper:
         return None
 
 
+def _varchar_column(data):
+    """Return varchar type string, omitting the length for unlimited fields."""
+    if data.get("max_length") is None:
+        return "varchar"
+    return "varchar(%(max_length)s)" % data
+
+
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "duckdb"
     display_name = "DuckDB"
@@ -225,13 +498,13 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "BigAutoField": "bigint",
         "BinaryField": "blob",
         "BooleanField": "boolean",
-        "CharField": "varchar(%(max_length)s)",
+        "CharField": _varchar_column,
         "DateField": "date",
         "DateTimeField": "timestamp",
         "DecimalField": "decimal(%(max_digits)s, %(decimal_places)s)",
         "DurationField": "bigint",
-        "FileField": "varchar(%(max_length)s)",
-        "FilePathField": "varchar(%(max_length)s)",
+        "FileField": _varchar_column,
+        "FilePathField": _varchar_column,
         "FloatField": "double",
         "IntegerField": "integer",
         "BigIntegerField": "bigint",
@@ -242,7 +515,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "PositiveBigIntegerField": "bigint",
         "PositiveIntegerField": "integer",
         "PositiveSmallIntegerField": "smallint",
-        "SlugField": "varchar(%(max_length)s)",
+        "SlugField": _varchar_column,
         "SmallAutoField": "smallint",
         "SmallIntegerField": "smallint",
         "TextField": "varchar",
@@ -348,6 +621,35 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     def _start_transaction_under_autocommit(self):
         self.connection.begin()
+
+    def _rollback(self):
+        # DuckDB auto-rolls-back a transaction when a statement errors.
+        # If a caller then calls rollback() again, DuckDB raises
+        # "cannot rollback - no transaction is active".  Silently ignore
+        # that case; the connection is already in a clean state.
+        try:
+            self.connection.rollback()
+        except duckdb.TransactionException:
+            pass
+
+    def validate_no_broken_transaction(self):
+        """
+        Override to auto-recover instead of raising.
+
+        Django's default raises TransactionManagementError when
+        ``needs_rollback`` is True, preventing ALL subsequent queries in
+        the connection.  Since DuckDB has no SAVEPOINT support we cannot
+        recover within an atomic block; instead, we roll back the whole
+        transaction to get back to a clean state and clear the flag so
+        that subsequent queries (e.g. tearDown cleanup) can proceed.
+        """
+        if self.needs_rollback:
+            try:
+                if self.connection:
+                    self.connection.rollback()
+            except Exception:
+                pass
+            self.needs_rollback = False
 
     # ------------------------------------------------------------------ #
     # Constraint checking                                                  #

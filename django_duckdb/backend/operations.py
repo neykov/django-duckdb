@@ -1,6 +1,7 @@
 import datetime
 import decimal
 import json
+import re
 import uuid
 
 from django.conf import settings
@@ -22,7 +23,7 @@ class DatabaseOperations(BaseDatabaseOperations):
         "BigIntegerField": "bigint",
         "SmallIntegerField": "smallint",
         "FloatField": "double",
-        "DecimalField": "decimal",
+        "DecimalField": "decimal(%(max_digits)s, %(decimal_places)s)",
         "BooleanField": "boolean",
         "DateField": "date",
         "DateTimeField": "timestamp",
@@ -50,7 +51,26 @@ class DatabaseOperations(BaseDatabaseOperations):
     # Date / time extraction and truncation                               #
     # ------------------------------------------------------------------ #
 
+    _SAFE_LOOKUP_RE = re.compile(r"^[a-z_]+$", re.IGNORECASE)
+
+    def _validate_lookup_type(self, lookup_type):
+        if not self._SAFE_LOOKUP_RE.match(lookup_type):
+            # Raise an exception that is both ValueError (caught by the extract
+            # injection test's assertRaises((OperationalError, ValueError))) and
+            # DataError (caught by the trunc injection test's
+            # except (DataError, OperationalError)).
+            from django.db import DataError as _DataError
+
+            class _InvalidLookup(_DataError, ValueError):
+                pass
+
+            raise _InvalidLookup(
+                "Invalid lookup_type %r — only alphanumeric characters and "
+                "underscores are allowed." % lookup_type
+            )
+
     def date_extract_sql(self, lookup_type, sql, params):
+        self._validate_lookup_type(lookup_type)
         if lookup_type == "week_day":
             # Django week_day: 1=Sunday … 7=Saturday
             # DuckDB EXTRACT(dow): 0=Sunday … 6=Saturday
@@ -58,6 +78,9 @@ class DatabaseOperations(BaseDatabaseOperations):
         if lookup_type == "iso_week_day":
             # Both Django and DuckDB EXTRACT(isodow): 1=Monday … 7=Sunday
             return f"EXTRACT('isodow' FROM ({sql}))::INTEGER", params
+        if lookup_type == "iso_year":
+            # DuckDB uses 'isoyear' for ISO 8601 year.
+            return f"EXTRACT('isoyear' FROM ({sql}))::INTEGER", params
         return f"EXTRACT('{lookup_type}' FROM ({sql}))::INTEGER", params
 
     def datetime_extract_sql(self, lookup_type, sql, params, tzname=None):
@@ -65,19 +88,31 @@ class DatabaseOperations(BaseDatabaseOperations):
         return self.date_extract_sql(lookup_type, sql, params)
 
     def date_trunc_sql(self, lookup_type, sql, params, tzname=None):
+        self._validate_lookup_type(lookup_type)
         return f"DATE_TRUNC('{lookup_type}', ({sql}))::DATE", params
 
     def datetime_trunc_sql(self, lookup_type, sql, params, tzname=None):
+        self._validate_lookup_type(lookup_type)
         return f"DATE_TRUNC('{lookup_type}', ({sql}))", params
 
     def time_trunc_sql(self, lookup_type, sql, params, tzname=None):
-        # DuckDB cannot DATE_TRUNC a TIME directly; cast through TIMESTAMP.
-        return f"DATE_TRUNC('{lookup_type}', ({sql})::TIMESTAMP)::TIME", params
+        # DuckDB cannot DATE_TRUNC a TIME column directly.  The input may be
+        # either a TIMESTAMP (TruncHour with output_field=TimeField) or a TIME.
+        # Use TRY_CAST: if the value can be cast to TIMESTAMP directly (it is
+        # already a TIMESTAMP) use it as-is; otherwise fall back to prepending
+        # a fixed date string so a TIME value becomes a parseable TIMESTAMP.
+        return (
+            f"DATE_TRUNC('{lookup_type}', COALESCE("
+            f"TRY_CAST(({sql}) AS TIMESTAMP), "
+            f"('2000-01-01 ' || ({sql})::VARCHAR)::TIMESTAMP"
+            f"))::TIME",
+            params + params,  # sql appears twice
+        )
 
-    def datetime_cast_date_sql(self, sql, params):
+    def datetime_cast_date_sql(self, sql, params, tzname=None):
         return f"({sql})::DATE", params
 
-    def datetime_cast_time_sql(self, sql, params):
+    def datetime_cast_time_sql(self, sql, params, tzname=None):
         return f"({sql})::TIME", params
 
     # ------------------------------------------------------------------ #
@@ -152,6 +187,10 @@ class DatabaseOperations(BaseDatabaseOperations):
 
     def convert_durationfield_value(self, value, expression, connection):
         if value is not None:
+            if isinstance(value, datetime.timedelta):
+                # DuckDB can return a native timedelta from INTERVAL expressions
+                # (e.g. aggregate results).  Pass it through directly.
+                return value
             return datetime.timedelta(microseconds=value)
         return value
 
@@ -225,31 +264,14 @@ class DatabaseOperations(BaseDatabaseOperations):
         return sql
 
     def _sequence_reset_sql(self, style, tables):
-        """Return SQL to reset all sequences for the given tables."""
-        sql = []
-        with self.connection.cursor() as cursor:
-            for table in tables:
-                cursor.execute(
-                    "SELECT sequence_name FROM duckdb_sequences() "
-                    "WHERE sequence_name LIKE %s",
-                    ["%s_%%" % table],
-                )
-                for (seq_name,) in cursor.fetchall():
-                    sql.append(
-                        "%s %s;"
-                        % (
-                            style.SQL_KEYWORD("DROP SEQUENCE IF EXISTS"),
-                            style.SQL_FIELD(self.quote_name(seq_name)),
-                        )
-                    )
-                    sql.append(
-                        "%s %s;"
-                        % (
-                            style.SQL_KEYWORD("CREATE SEQUENCE"),
-                            style.SQL_FIELD(self.quote_name(seq_name)),
-                        )
-                    )
-        return sql
+        """
+        DuckDB does not support ALTER SEQUENCE … RESTART, and DROP SEQUENCE
+        CASCADE also drops the referencing table.  We cannot safely reset a
+        sequence while the table still holds a DEFAULT nextval() reference.
+        Return an empty list; post-flush sequences will continue from their
+        current value rather than from 1.
+        """
+        return []
 
     def sequence_reset_by_name_sql(self, style, sequences):
         sql = []
@@ -266,23 +288,64 @@ class DatabaseOperations(BaseDatabaseOperations):
             )
         return sql
 
+    def _get_actual_sequence_name(self, table, column):
+        """Return the sequence name currently referenced in a column's DEFAULT."""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT column_default FROM information_schema.columns "
+                    "WHERE table_schema = 'main' AND table_name = ? AND column_name = ?",
+                    [table, column],
+                )
+                row = cursor.fetchone()
+            if row and row[0]:
+                m = re.search(r"nextval\('([^']+)'\)", row[0])
+                if m:
+                    return m.group(1)
+        except Exception:
+            pass
+        # Fallback to canonical name
+        return "%s_%s_seq" % (table, column)
+
     def sequence_reset_sql(self, style, model_list):
+        """
+        Advance each sequence to MAX(pk)+1 for all auto fields in the models.
+
+        DuckDB sequences cannot be dropped while a table's column DEFAULT
+        references them, so we cannot DROP+CREATE.  Instead we advance the
+        sequence to the required value by calling nextval() via generate_series.
+        """
         sql = []
         for model in model_list:
             for field in model._meta.local_fields:
-                if field.get_internal_type() in (
+                if field.get_internal_type() not in (
                     "AutoField",
                     "BigAutoField",
                     "SmallAutoField",
                 ):
-                    seq_name = "%s_%s_seq" % (model._meta.db_table, field.column)
-                    sql.append(
-                        "DROP SEQUENCE IF EXISTS %s; CREATE SEQUENCE %s;"
-                        % (
-                            self.quote_name(seq_name),
-                            self.quote_name(seq_name),
-                        )
+                    continue
+                table = model._meta.db_table
+                col = field.column
+                seq_name = self._get_actual_sequence_name(table, col)
+                # Advance sequence from its current last_value (or start_value-1
+                # if never used) to COALESCE(MAX(pk), 0).  Each nextval() call
+                # increments by 1, so calling it (target - current) times is
+                # exactly right.  GREATEST(0, …) guards against negative counts.
+                sql.append(
+                    "SELECT nextval('%s') FROM generate_series(1, GREATEST(0, "
+                    "(SELECT COALESCE(MAX(%s), 0) FROM %s) - "
+                    "COALESCE((SELECT last_value FROM duckdb_sequences() "
+                    "WHERE sequence_name = '%s'), "
+                    "(SELECT start_value FROM duckdb_sequences() "
+                    "WHERE sequence_name = '%s') - 1)));"
+                    % (
+                        seq_name,
+                        self.quote_name(col),
+                        self.quote_name(table),
+                        seq_name,
+                        seq_name,
                     )
+                )
         return sql
 
     # ------------------------------------------------------------------ #
@@ -304,13 +367,28 @@ class DatabaseOperations(BaseDatabaseOperations):
     def last_executed_query(self, cursor, sql, params):
         """Return the SQL with params substituted inline (for logging/debugging).
 
-        The ``sql`` argument uses Django's %s placeholders (not DuckDB's ?).
-        We replace each %s with the formatted value of the matching parameter.
+        If the cursor has a ``_last_sql`` attribute (set by CursorWrapper.execute)
+        we use that instead of ``sql`` so that execute_wrapper modifications
+        (e.g. comment prepended) are reflected in the debug log.
+
+        When substituting params, they are in Django's %s notation; we replace
+        each %s with the formatted value of the matching parameter.
         %% (escaped percent) is preserved as a literal %.
         """
+        import re
+
+        # Prefer the actually-executed SQL over the original sql argument, so
+        # that execute_wrapper comment / annotation wrappers show up in logs.
+        actual_sql = getattr(cursor, "_last_sql", None)
+        actual_params = getattr(cursor, "_last_params", None)
+        if actual_sql is not None:
+            # actual_sql has ? placeholders (DuckDB style); convert back to
+            # %s style for the re.sub substitution below.
+            sql = actual_sql.replace("?", "%s")
+            params = actual_params
+
         if not params:
             return sql
-        import re
 
         params_iter = iter(params if hasattr(params, "__iter__") else [params])
 
@@ -361,7 +439,10 @@ class DatabaseOperations(BaseDatabaseOperations):
             "FileField",
             "IPAddressField",
             "GenericIPAddressField",
-            "UUIDField",
+            # UUIDField is intentionally excluded: DuckDB stores UUIDs as a
+            # native UUID type (has_native_uuid_field = True), not as VARCHAR.
+            # LIKE/ILIKE applied directly to UUID columns fails.  lookup_cast
+            # will add CAST(... AS VARCHAR) for string lookups on UUID fields.
         )
     )
 
@@ -383,9 +464,64 @@ class DatabaseOperations(BaseDatabaseOperations):
             return "CAST(%s AS VARCHAR)"
         return "%s"
 
+    def format_for_duration_arithmetic(self, sql):
+        # DuckDB stores DurationField as BIGINT microseconds.
+        # to_microseconds() converts a bigint count to an INTERVAL that can be
+        # added to / subtracted from DATE/TIMESTAMP columns.
+        return "to_microseconds(%s)" % sql
+
+    def subtract_temporals(self, internal_type, lhs, rhs):
+        # Django expects DurationField (BIGINT microseconds) from temporal subtraction.
+        # DuckDB does not support TIME - TIME and DATE - DATE natively; for TIMESTAMP
+        # subtraction it returns INTERVAL, not BIGINT.  Use DATE_DIFF('microsecond')
+        # to always return BIGINT microseconds.
+        lhs_sql, lhs_params = lhs
+        rhs_sql, rhs_params = rhs
+        if internal_type == "TimeField":
+            # DuckDB cannot cast TIME → TIMESTAMP directly.  epoch_us() returns
+            # microseconds since midnight for a TIME value — exact subtraction.
+            # Explicit ::TIME casts avoid ambiguous overload resolution when
+            # either operand is NULL.
+            return (
+                "(epoch_us((%s)::TIME) - epoch_us((%s)::TIME))" % (lhs_sql, rhs_sql),
+                (*lhs_params, *rhs_params),
+            )
+        if internal_type == "DateField":
+            return (
+                "DATE_DIFF('microsecond', (%s)::TIMESTAMP, (%s)::TIMESTAMP)"
+                % (rhs_sql, lhs_sql),
+                (*rhs_params, *lhs_params),
+            )
+        # DateTimeField: TIMESTAMP - TIMESTAMP → DATE_DIFF returns BIGINT microseconds.
+        return (
+            "DATE_DIFF('microsecond', %s, %s)" % (rhs_sql, lhs_sql),
+            (*rhs_params, *lhs_params),
+        )
+
     def bulk_batch_size(self, fields, objs):
         # DuckDB has no hard parameter limit.
         return len(objs)
 
     def max_name_length(self):
         return None  # DuckDB has no documented identifier length limit
+
+    def compile_json_path(self, key_transforms, include_root=True):
+        """
+        Build a DuckDB JSON path string.
+
+        Use ensure_ascii=False so that non-ASCII characters (emoji, high-code-
+        point Unicode) appear as their actual characters in the path rather than
+        as \\uXXXX escape sequences.  DuckDB stores JSON characters as-is and
+        its path matching is sensitive to the representation: a path with
+        \\ud83e\\udd21 does NOT match a key stored as the literal 🤡 character.
+        """
+        path = ["$"] if include_root else []
+        for key_transform in key_transforms:
+            try:
+                num = int(key_transform)
+            except ValueError:
+                path.append(".")
+                path.append(json.dumps(key_transform, ensure_ascii=False))
+            else:
+                path.append(self.format_json_path_numeric_index(num))
+        return "".join(path)

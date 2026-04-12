@@ -16,6 +16,7 @@ validates foreign keys at the application layer.
 """
 
 import copy
+import datetime
 import re
 from decimal import Decimal
 
@@ -47,7 +48,16 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
 
     def _auto_field_sequence_name(self, model, field):
         """Return the canonical sequence name for an auto field on the given model."""
-        return "%s_%s_seq" % (model._meta.db_table, field.column)
+        # Strip surrounding quotes from table/column names so the sequence
+        # name is a valid plain identifier even when db_table or db_column
+        # uses quoting (e.g. db_table='"foo"', db_column='"quoted_id"').
+        # Also replace dots and spaces with underscores: DuckDB parses a dot
+        # in an unquoted identifier as a schema separator (e.g.
+        # "schema.seqname"), which would cause the sequence lookup to search
+        # in the wrong catalog schema.
+        table = strip_quotes(model._meta.db_table).replace(".", "_").replace(" ", "_")
+        col = strip_quotes(field.column).replace(".", "_").replace(" ", "_")
+        return "%s_%s_seq" % (table, col)
 
     # ------------------------------------------------------------------ #
     # Column SQL                                                           #
@@ -87,6 +97,15 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             return "NULL"
         if isinstance(value, (bytes, bytearray, memoryview)):
             return "from_hex('%s')" % bytes(value).hex()
+        if isinstance(value, datetime.datetime):
+            return "'%s'" % value.isoformat(sep=" ")
+        if isinstance(value, datetime.date):
+            return "'%s'" % value.isoformat()
+        if isinstance(value, datetime.time):
+            return "'%s'" % value.isoformat()
+        if isinstance(value, datetime.timedelta):
+            total_us = int(value.total_seconds() * 1_000_000)
+            return str(total_us)
         raise ValueError(
             "Cannot quote parameter value %r of type %s" % (value, type(value))
         )
@@ -119,6 +138,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         the sequence currently in use.  We alternate between the canonical
         name (``t_c_seq``) and an alternate (``t_c_seq_alt``).
         """
+        table = strip_quotes(table)
+        column = strip_quotes(column)
         primary = "%s_%s_seq" % (table, column)
         alternate = "%s_%s_seq_alt" % (table, column)
         current = self._get_current_sequence_name(table, column)
@@ -144,9 +165,14 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         for field in model._meta.local_fields:
             if field.get_internal_type() in self._AUTO_FIELD_TYPES:
                 seq = self._auto_field_sequence_name(model, field)
-                self.execute("DROP SEQUENCE IF EXISTS %s" % self.quote_name(seq))
+                # CASCADE handles the case where another table was renamed
+                # (keeping the sequence dependency) but not yet dropped.
                 self.execute(
-                    "DROP SEQUENCE IF EXISTS %s" % self.quote_name(seq + "_alt")
+                    "DROP SEQUENCE IF EXISTS %s CASCADE" % self.quote_name(seq)
+                )
+                self.execute(
+                    "DROP SEQUENCE IF EXISTS %s CASCADE"
+                    % self.quote_name(seq + "_alt")
                 )
 
     # ------------------------------------------------------------------ #
@@ -309,8 +335,36 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
 
         for alter_field in alter_fields:
             old_field, new_field = alter_field
-            body.pop(old_field.name, None)
+            popped = body.pop(old_field.name, None)
             mapping.pop(old_field.column, None)
+            # If body.pop was a no-op (the field name doesn't match anything in
+            # model._meta), the field was renamed at the DB level before this
+            # call.  The body/mapping still hold the OLD meta field (under the
+            # original meta name and column).  We need to remove it so the
+            # INSERT SELECT doesn't reference a non-existent column.
+            if popped is None:
+                # The field was renamed at the DB level before this call, so
+                # old_field.name isn't in model._meta (body).  Find the
+                # corresponding field in body by looking for the one that has
+                # the same primary_key status and whose DB column is NOT the
+                # same as old_field.column (since the DB rename already
+                # happened, meta still carries the pre-rename column name).
+                new_names = {nf.name for _, nf in alter_fields}
+                for meta_name, meta_field in list(body.items()):
+                    if (
+                        meta_name not in new_names
+                        and meta_field.primary_key == old_field.primary_key
+                        and meta_field.column != old_field.column
+                        # meta_field.column must not exist in the old table;
+                        # it was the column that was renamed to old_field.column
+                        and meta_field.column not in (
+                            mf.column
+                            for _, mf in alter_fields
+                        )
+                    ):
+                        body.pop(meta_name, None)
+                        mapping.pop(meta_field.column, None)
+                        break
             body[new_field.name] = new_field
             rename_mapping[old_field.name] = new_field.name
             if new_field.generated:
@@ -391,19 +445,46 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         # column_sql() can emit the correct DEFAULT nextval(…).
         self._remake_seq_map = {}
         old_table = model._meta.db_table
+        # Build the set of columns that actually exist in the old table so we
+        # don't SELECT from non-existent columns (which would abort the
+        # DuckDB transaction and corrupt subsequent statements).
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'main' AND table_name = ?",
+                    [strip_quotes(old_table)],
+                )
+                old_table_cols = {row[0] for row in cursor.fetchall()}
+        except Exception:
+            old_table_cols = None  # unknown: allow the MAX query to try anyway
         for field in model._meta.local_concrete_fields:
             if field.get_internal_type() not in self._AUTO_FIELD_TYPES:
                 continue
             col = field.column
             seq_name = self._next_sequence_name(old_table, col)
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT COALESCE(MAX(%s), 0) + 1 FROM %s"
-                    % (self.quote_name(col), self.quote_name(old_table))
-                )
-                start = cursor.fetchone()[0]
+            # Only run MAX() if the column actually exists in the old table.
+            # If the column was DB-renamed before this _remake_table call,
+            # model._meta still carries the old column name, which no longer
+            # exists.  Running MAX() against it would raise a BinderError that
+            # aborts the DuckDB transaction and corrupts subsequent DDL.
+            if old_table_cols is not None and col not in old_table_cols:
+                start = 1
+            else:
+                try:
+                    with self.connection.cursor() as cursor:
+                        cursor.execute(
+                            "SELECT COALESCE(MAX(%s), 0) + 1 FROM %s"
+                            % (self.quote_name(col), self.quote_name(old_table))
+                        )
+                        start = cursor.fetchone()[0]
+                except Exception:
+                    # Column may have been altered to a non-integer type (e.g.
+                    # UUID) in a previous operation in the same transaction;
+                    # seed from 1.
+                    start = 1
             # Ensure the chosen name is free (e.g. leftover from a failed remake).
-            self.execute("DROP SEQUENCE IF EXISTS %s" % self.quote_name(seq_name))
+            self.execute("DROP SEQUENCE IF EXISTS %s CASCADE" % self.quote_name(seq_name))
             self.execute(
                 "CREATE SEQUENCE %s START %d" % (self.quote_name(seq_name), start)
             )
@@ -432,7 +513,21 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             key = (new_model._meta.db_table, col)
             if key not in self._remake_seq_map:
                 seq_name = self._next_sequence_name(old_table, col)
-                self.execute("DROP SEQUENCE IF EXISTS %s" % self.quote_name(seq_name))
+                self.execute("DROP SEQUENCE IF EXISTS %s CASCADE" % self.quote_name(seq_name))
+                self.execute("CREATE SEQUENCE %s" % self.quote_name(seq_name))
+                self._remake_seq_map[key] = seq_name
+
+        # If the new model has auto-created auto fields (e.g. Django's metaclass
+        # auto-added an `id` pk because body has no explicit PK), pre-create
+        # sequences for those too so column_sql() doesn't fall back to the
+        # temp-table-named sequence which doesn't exist.
+        for field in new_model._meta.local_concrete_fields:
+            if field.get_internal_type() not in self._AUTO_FIELD_TYPES:
+                continue
+            key = (new_model._meta.db_table, field.column)
+            if key not in self._remake_seq_map:
+                seq_name = self._next_sequence_name(old_table, field.column)
+                self.execute("DROP SEQUENCE IF EXISTS %s CASCADE" % self.quote_name(seq_name))
                 self.execute("CREATE SEQUENCE %s" % self.quote_name(seq_name))
                 self._remake_seq_map[key] = seq_name
         # --------------------------------------------------------------------
@@ -469,7 +564,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 self._auto_field_sequence_name(model, field) + "_alt",
             ):
                 if seq not in new_seq_names:
-                    self.execute("DROP SEQUENCE IF EXISTS %s" % self.quote_name(seq))
+                    self.execute("DROP SEQUENCE IF EXISTS %s CASCADE" % self.quote_name(seq))
 
         self.alter_db_table(
             new_model,
@@ -513,11 +608,29 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             if field.remote_field.through._meta.auto_created:
                 self.delete_model(field.remote_field.through)
         else:
-            # DuckDB's ALTER TABLE DROP COLUMN fails whenever the table has
-            # ANY non-PK index.  Use _remake_table unconditionally.
             if field.db_parameters(connection=self.connection)["type"] is None:
                 return
+            # DuckDB 1.5.1 bug: ALTER TABLE DROP COLUMN is unreliable in
+            # transactions — even after DROP INDEX, DuckDB's catalog still sees
+            # the old index dependency and raises:
+            #   "Cannot drop this column: an index depends on it!"
+            #   "Cannot drop this column: an index depends on a column after it!"
+            # To avoid this entirely, always use _remake_table for DROP COLUMN.
             self._remake_table(model, delete_field=field)
+
+    def _table_has_user_indexes(self, table_name):
+        """Return True if the table has any non-PK user-created indexes."""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM duckdb_indexes() "
+                    "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
+                    [strip_quotes(table_name)],
+                )
+                row = cursor.fetchone()
+                return bool(row and row[0] > 0)
+        except Exception:
+            return True  # Conservative: assume indexes exist if query fails
 
     def _alter_field(
         self,
@@ -531,32 +644,115 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         strict=False,
     ):
         """
-        Alter a column.  DuckDB's ALTER TABLE restrictions (any non-PK index
-        on the table blocks all ALTER COLUMN operations) mean we must use
-        _remake_table for almost all changes.  The only safe shortcut is a
-        pure column rename with no other changes.
+        Alter a column.
+
+        For pure column renames (same type, no structural change), use
+        ALTER TABLE RENAME COLUMN when the table has no user-created indexes.
+        DuckDB raises a DependencyException if indexes exist when renaming.
+        Unlike the SQLite backend, we do not block on FK db_constraint since
+        we never emit FK constraints (sql_create_fk = None).
+
+        All other changes go through _remake_table.
         """
-        # Pure rename with no structural changes: use ALTER TABLE RENAME COLUMN.
+        # Pure rename: same column SQL, only the name changed.
+        # DuckDB raises DependencyException when renaming a column that has
+        # any user-created index.  We work around this by temporarily dropping
+        # all non-PK indexes, executing the RENAME COLUMN, and then recreating
+        # the indexes with the old column name substituted by the new one (in
+        # both the ON clause and index name).  This correctly handles
+        # index_together, unique_together, and Meta.indexes alike.
         if (
             old_field.column != new_field.column
-            and old_type == new_type
-            and old_field.null == new_field.null
-            and old_field.primary_key == new_field.primary_key
-            and old_field.unique == new_field.unique
-            and not (old_field.remote_field and old_field.db_constraint)
-            and not (new_field.remote_field and new_field.db_constraint)
+            and self.column_sql(model, old_field) == self.column_sql(model, new_field)
         ):
-            return self.execute(
-                self._rename_field_sql(
-                    model._meta.db_table, old_field, new_field, new_type
+            table = model._meta.db_table
+            table_unquoted = strip_quotes(table)
+            # Collect all user (non-PK) index SQL before dropping.
+            index_sqls = []
+            with self.connection.cursor() as cursor:
+                try:
+                    cursor.execute(
+                        "SELECT index_name, sql FROM duckdb_indexes() "
+                        "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
+                        [table_unquoted],
+                    )
+                    for _idx_name, idx_sql in cursor.fetchall():
+                        if idx_sql:
+                            index_sqls.append(idx_sql)
+                except Exception:
+                    pass
+            # Drop user indexes so RENAME COLUMN succeeds.
+            for idx_sql in index_sqls:
+                m = re.search(
+                    r"CREATE (?:UNIQUE )?INDEX (\S+)", idx_sql, re.IGNORECASE
                 )
+                if m:
+                    idx_name = m.group(1).strip('"')
+                    self.execute(
+                        "DROP INDEX IF EXISTS %s" % self.quote_name(idx_name)
+                    )
+            # Rename the column.
+            self.execute(
+                self._rename_field_sql(table, old_field, new_field, new_type)
             )
+            # Update any deferred SQL that references the old column name.
+            old_col = old_field.column
+            new_col = new_field.column
+            for sql in self.deferred_sql:
+                if hasattr(sql, "rename_column_references"):
+                    sql.rename_column_references(table, old_col, new_col)
+            # Recreate indexes with the old column name replaced by the new.
+            for idx_sql in index_sqls:
+                idx_sql = idx_sql.rstrip("; ").rstrip(";")
+                # Replace column name where it appears as a standalone SQL word
+                # (column list: surrounded by (, ), comma, space).
+                new_idx_sql = re.sub(
+                    r"\b%s\b" % re.escape(old_col),
+                    new_col,
+                    idx_sql,
+                    flags=re.IGNORECASE,
+                )
+                # Also replace the column name inside the index name where it is
+                # surrounded by underscores (Django-generated names like
+                # tbl_pink_weight_<hash>_uniq).  This avoids a DuckDB MVCC
+                # conflict that prevents creating an index with the same name as
+                # one that was just dropped in the same transaction.
+                new_idx_sql = new_idx_sql.replace(
+                    "_%s_" % old_col, "_%s_" % new_col
+                )
+                self.execute(new_idx_sql)
+            return
+
+        # If only Python-level attributes changed (e.g., default, help_text)
+        # and nothing about the actual column SQL, indexes, or uniqueness
+        # differs, skip the remake entirely.
+        old_col_sql, old_col_params = self.column_sql(model, old_field, include_default=False)
+        new_col_sql, new_col_params = self.column_sql(model, new_field, include_default=False)
+        # DuckDB does not preserve VARCHAR(n) lengths in the catalog — both
+        # varchar(50) and varchar(75) are stored as plain VARCHAR.  Normalise
+        # the SQL before comparing so that a length-only change (e.g. SlugField
+        # max_length=50 → 75) is correctly identified as a no-op.
+        _varchar_re = re.compile(r"\bvarchar\(\d+\)", re.IGNORECASE)
+        old_col_sql_norm = _varchar_re.sub("varchar", old_col_sql or "")
+        new_col_sql_norm = _varchar_re.sub("varchar", new_col_sql or "")
+        if (
+            old_field.column == new_field.column
+            and old_col_sql_norm == new_col_sql_norm
+            and old_col_params == new_col_params
+            and bool(old_field.db_index) == bool(new_field.db_index)
+            and bool(old_field.unique) == bool(new_field.unique)
+            and old_db_params.get("check") == new_db_params.get("check")
+        ):
+            return
 
         # All other changes go through _remake_table.
         self._remake_table(model, alter_fields=[(old_field, new_field)])
 
-        # When uniqueness changes, related models pointing at this field may
-        # need rebuilding too (mirrors SQLite backend behaviour).
+        # Rebuild tables with FKs pointing to this field when the type changed.
+        # DuckDB enforces strict column types, so FK columns in child tables
+        # must match the referenced column type exactly.  We do a transitive
+        # BFS so that MTI chains (GrandchildModel → ChildModel → ParentModel)
+        # are all updated when the parent PK type changes.
         old_collation = old_db_params.get("collation")
         new_collation = new_db_params.get("collation")
         if new_field.unique and (
@@ -578,47 +774,26 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                         continue
                     if m2m.remote_field.through._meta.auto_created:
                         related_models.add(m2m.remote_field.through)
+            # Transitively collect models that have FK to any already-included
+            # model's PK — handles MTI chains like ShetlandRider.pony_id →
+            # ShetlandPony.pony_ptr_id after changing Pony.id type.
+            seen = related_models | {model}
+            queue = list(related_models)
+            while queue:
+                current = queue.pop()
+                for remote_field in current._meta.related_objects:
+                    dep = remote_field.related_model
+                    if (
+                        dep not in seen
+                        and dep != current
+                        and not remote_field.many_to_many
+                        and remote_field.field_name == current._meta.pk.name
+                    ):
+                        related_models.add(dep)
+                        seen.add(dep)
+                        queue.append(dep)
             for related_model in related_models:
                 self._remake_table(related_model)
-
-    def _alter_many_to_many(self, model, old_field, new_field, strict):
-        if (
-            old_field.remote_field.through._meta.db_table
-            == new_field.remote_field.through._meta.db_table
-        ):
-            self._remake_table(
-                old_field.remote_field.through,
-                alter_fields=[
-                    (
-                        old_field.remote_field.through._meta.get_field(
-                            old_field.m2m_reverse_field_name()
-                        ),
-                        new_field.remote_field.through._meta.get_field(
-                            new_field.m2m_reverse_field_name()
-                        ),
-                    ),
-                    (
-                        old_field.remote_field.through._meta.get_field(
-                            old_field.m2m_field_name()
-                        ),
-                        new_field.remote_field.through._meta.get_field(
-                            new_field.m2m_field_name()
-                        ),
-                    ),
-                ],
-            )
-            return
-        self.create_model(new_field.remote_field.through)
-        self.execute(
-            "INSERT INTO %s (%s) SELECT %s FROM %s"
-            % (
-                self.quote_name(new_field.remote_field.through._meta.db_table),
-                ", ".join(["id", new_field.m2m_column_name(), new_field.m2m_reverse_name()]),
-                ", ".join(["id", old_field.m2m_column_name(), old_field.m2m_reverse_name()]),
-                self.quote_name(old_field.remote_field.through._meta.db_table),
-            )
-        )
-        self.delete_model(old_field.remote_field.through)
 
     # ------------------------------------------------------------------ #
     # Constraints                                                          #
@@ -648,3 +823,67 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             super().remove_constraint(model, constraint)
         else:
             self._remake_table(model)
+
+    # ------------------------------------------------------------------ #
+    # M2M alterations                                                      #
+    # ------------------------------------------------------------------ #
+
+    def _alter_many_to_many(self, model, old_field, new_field, strict):
+        """Alter M2Ms to repoint their to= endpoints."""
+        if (
+            old_field.remote_field.through._meta.db_table
+            == new_field.remote_field.through._meta.db_table
+        ):
+            # Same through table name — only the FK columns changed.
+            self._remake_table(
+                old_field.remote_field.through,
+                alter_fields=[
+                    (
+                        old_field.remote_field.through._meta.get_field(
+                            old_field.m2m_reverse_field_name()
+                        ),
+                        new_field.remote_field.through._meta.get_field(
+                            new_field.m2m_reverse_field_name()
+                        ),
+                    ),
+                    (
+                        old_field.remote_field.through._meta.get_field(
+                            old_field.m2m_field_name()
+                        ),
+                        new_field.remote_field.through._meta.get_field(
+                            new_field.m2m_field_name()
+                        ),
+                    ),
+                ],
+            )
+            return
+
+        # Different through table: create new, copy data, delete old.
+        # We deliberately omit the 'id' column so the new table's sequence
+        # generates fresh IDs — DuckDB provides no way to reseed a sequence
+        # that a table column depends on (ALTER SEQUENCE not implemented,
+        # CREATE OR REPLACE raises DependencyException).  M2M through-table
+        # ids are never referenced by other tables, so this is safe.
+        self.create_model(new_field.remote_field.through)
+        new_db_table = new_field.remote_field.through._meta.db_table
+        old_db_table = old_field.remote_field.through._meta.db_table
+        self.execute(
+            "INSERT INTO %s (%s) SELECT %s FROM %s"
+            % (
+                self.quote_name(new_db_table),
+                ", ".join(
+                    [
+                        new_field.m2m_column_name(),
+                        new_field.m2m_reverse_name(),
+                    ]
+                ),
+                ", ".join(
+                    [
+                        old_field.m2m_column_name(),
+                        old_field.m2m_reverse_name(),
+                    ]
+                ),
+                self.quote_name(old_db_table),
+            )
+        )
+        self.delete_model(old_field.remote_field.through)
