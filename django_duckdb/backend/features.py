@@ -34,6 +34,7 @@ class DatabaseFeatures(BaseDatabaseFeatures):
 
     # Native types
     has_native_uuid_field = True
+    has_native_duration_field = True
 
     # Compound / window
     can_distinct_on_fields = True
@@ -288,8 +289,8 @@ class DatabaseFeatures(BaseDatabaseFeatures):
             # the ALTER TABLE fails.
             "schema.tests.SchemaTests.test_check_constraint_exact_jsonfield",
             # Adds CheckConstraint(condition=Q(duration__gt=timedelta(
-            # minutes=5))) — DuckDB doesn't support INTERVAL literals in
-            # CHECK constraint expressions.
+            # minutes=5))) then asserts the constraint exists by name —
+            # DuckDB auto-generates constraint names, so the lookup fails.
             "schema.tests.SchemaTests.test_check_constraint_timedelta_param",
             # Adds CheckConstraint(condition=Q(author__gt=0)) on a FK model
             # then asserts it appears in get_constraints() by name — name
@@ -453,7 +454,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
             "FilePathField": "TextField",
             "IPAddressField": "TextField",
             "GenericIPAddressField": "TextField",
-            "DurationField": "BigIntegerField",
             # Auto fields are stored as BIGINT/SMALLINT/INTEGER sequences;
             # get_field_type returns the base integer type.
             "AutoField": "IntegerField",

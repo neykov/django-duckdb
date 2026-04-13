@@ -281,6 +281,57 @@ def _patch_cast_for_duckdb():
 _patch_cast_for_duckdb()
 
 
+def _patch_duration_aggregates_for_duckdb():
+    """
+    DuckDB does not support SUM(INTERVAL) or AVG(INTERVAL).  Both Sum and Avg
+    inherit from FixDurationInputMixin, which Django already uses on Oracle for
+    the same problem.  We add an as_duckdb method that converts
+    INTERVAL → epoch_us (BIGINT microseconds), aggregates, then converts back
+    via to_microseconds().
+    """
+    from django.db.models.functions.mixins import FixDurationInputMixin
+
+    def _fix_duration_as_duckdb(self, compiler, connection, **extra_context):
+        if self.output_field.get_internal_type() == "DurationField":
+            # Compile the default aggregate SQL (e.g. SUM("col"), AVG("col"))
+            # via the base as_sql, then wrap: epoch_us converts INTERVAL to
+            # BIGINT microseconds so the aggregate function works, and
+            # to_microseconds converts the result back to INTERVAL.
+            sql, params = self.as_sql(compiler, connection, **extra_context)
+            # Replace FUNC(expr) with to_microseconds(FUNC(epoch_us(expr))::BIGINT).
+            # The compiled sql looks like: SUM("table"."col") or AVG(…)
+            # We need to wrap the inner expression with epoch_us().
+            inner_sql, inner_params = compiler.compile(
+                self.get_source_expressions()[0]
+            )
+            # Build: FUNC(DISTINCT? epoch_us(inner))
+            distinct = "DISTINCT " if getattr(self, "distinct", False) else ""
+            func = self.function
+            # Reconstruct the filter clause if present.
+            filter_sql = ""
+            filter_params = ()
+            if self.filter:
+                filter_sql_part, filter_params = compiler.compile(self.filter)
+                filter_sql = " FILTER (WHERE %s)" % filter_sql_part
+            agg_sql = "%s(%sepoch_us(%s))%s" % (
+                func,
+                distinct,
+                inner_sql,
+                filter_sql,
+            )
+            return (
+                "to_microseconds((%s)::BIGINT)" % agg_sql,
+                (*inner_params, *filter_params),
+            )
+        return self.as_sql(compiler, connection, **extra_context)
+
+    if not hasattr(FixDurationInputMixin, "as_duckdb"):
+        FixDurationInputMixin.as_duckdb = _fix_duration_as_duckdb
+
+
+_patch_duration_aggregates_for_duckdb()
+
+
 # Regex that matches %s (parameter placeholder) and %% (escaped percent).
 _PARAM_RE = re.compile(r"%%|%s")
 
@@ -503,7 +554,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "DateField": "date",
         "DateTimeField": "timestamp",
         "DecimalField": "decimal(%(max_digits)s, %(decimal_places)s)",
-        "DurationField": "bigint",
+        "DurationField": "interval",
         "FileField": _varchar_column,
         "FilePathField": _varchar_column,
         "FloatField": "double",

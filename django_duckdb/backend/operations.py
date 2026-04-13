@@ -219,10 +219,6 @@ class DatabaseOperations(BaseDatabaseOperations):
             return "xor(%s)" % ", ".join(sub_expressions)
         return super().combine_expression(connector, sub_expressions)
 
-    def combine_duration_expression(self, connector, sub_expressions):
-        # Durations are stored as BIGINT microseconds; plain arithmetic works.
-        return self.combine_expression(connector, sub_expressions)
-
     # ------------------------------------------------------------------ #
     # Value adapters                                                       #
     # ------------------------------------------------------------------ #
@@ -275,8 +271,6 @@ class DatabaseOperations(BaseDatabaseOperations):
             #    The resulting Python datetime gains tzinfo even though the
             #    application expects naive datetimes.  Strip it.
             converters.append(self.convert_datetimefield_value)
-        if internal_type == "DurationField":
-            converters.append(self.convert_durationfield_value)
         if internal_type == "BinaryField":
             converters.append(self.convert_binaryfield_value)
         if internal_type == "UUIDField":
@@ -301,15 +295,6 @@ class DatabaseOperations(BaseDatabaseOperations):
             # the wall-clock digits (replace, not make_naive which shifts to UTC).
             if timezone.is_aware(value):
                 value = value.replace(tzinfo=None)
-        return value
-
-    def convert_durationfield_value(self, value, expression, connection):
-        if value is not None:
-            if isinstance(value, datetime.timedelta):
-                # DuckDB can return a native timedelta from INTERVAL expressions
-                # (e.g. aggregate results).  Pass it through directly.
-                return value
-            return datetime.timedelta(microseconds=value)
         return value
 
     def convert_binaryfield_value(self, value, expression, connection):
@@ -581,39 +566,26 @@ class DatabaseOperations(BaseDatabaseOperations):
             return "CAST(%s AS VARCHAR)"
         return "%s"
 
-    def format_for_duration_arithmetic(self, sql):
-        # DuckDB stores DurationField as BIGINT microseconds.
-        # to_microseconds() converts a bigint count to an INTERVAL that can be
-        # added to / subtracted from DATE/TIMESTAMP columns.
-        return "to_microseconds(%s)" % sql
-
     def subtract_temporals(self, internal_type, lhs, rhs):
-        # Django expects DurationField (BIGINT microseconds) from temporal subtraction.
-        # DuckDB does not support TIME - TIME and DATE - DATE natively; for TIMESTAMP
-        # subtraction it returns INTERVAL, not BIGINT.  Use DATE_DIFF('microsecond')
-        # to always return BIGINT microseconds.
         lhs_sql, lhs_params = lhs
         rhs_sql, rhs_params = rhs
         if internal_type == "TimeField":
-            # DuckDB cannot cast TIME → TIMESTAMP directly.  epoch_us() returns
-            # microseconds since midnight for a TIME value — exact subtraction.
-            # Explicit ::TIME casts avoid ambiguous overload resolution when
-            # either operand is NULL.
+            # DuckDB does not support TIME - TIME.  Cast to TIMESTAMP via a
+            # fixed date so standard TIMESTAMP subtraction returns INTERVAL.
             return (
-                "(epoch_us((%s)::TIME) - epoch_us((%s)::TIME))" % (lhs_sql, rhs_sql),
+                "((DATE '2000-01-01' + (%s)::TIME) - (DATE '2000-01-01' + (%s)::TIME))"
+                % (lhs_sql, rhs_sql),
                 (*lhs_params, *rhs_params),
             )
         if internal_type == "DateField":
+            # DATE - DATE returns INTEGER (days) in DuckDB, not INTERVAL.
+            # Cast to TIMESTAMP so subtraction returns a native INTERVAL.
             return (
-                "DATE_DIFF('microsecond', (%s)::TIMESTAMP, (%s)::TIMESTAMP)"
-                % (rhs_sql, lhs_sql),
-                (*rhs_params, *lhs_params),
+                "((%s)::TIMESTAMP - (%s)::TIMESTAMP)" % (lhs_sql, rhs_sql),
+                (*lhs_params, *rhs_params),
             )
-        # DateTimeField: TIMESTAMP - TIMESTAMP → DATE_DIFF returns BIGINT microseconds.
-        return (
-            "DATE_DIFF('microsecond', %s, %s)" % (rhs_sql, lhs_sql),
-            (*rhs_params, *lhs_params),
-        )
+        # DateTimeField: TIMESTAMP - TIMESTAMP returns INTERVAL natively.
+        return super().subtract_temporals(internal_type, lhs, rhs)
 
     def bulk_batch_size(self, fields, objs):
         # DuckDB has no hard parameter limit.

@@ -101,7 +101,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             return "'%s'" % value.isoformat()
         if isinstance(value, datetime.timedelta):
             total_us = int(value.total_seconds() * 1_000_000)
-            return str(total_us)
+            return "to_microseconds(%d)" % total_us
         raise ValueError(
             "Cannot quote parameter value %r of type %s" % (value, type(value))
         )
