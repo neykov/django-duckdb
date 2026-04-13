@@ -249,9 +249,12 @@ _patch_lpad_rpad_for_duckdb()
 
 def _patch_cast_for_duckdb():
     """
+    Use DuckDB/PostgreSQL ``::`` cast syntax and fix VARCHAR(N) truncation.
+
     DuckDB's CAST(x AS VARCHAR(N)) does not truncate to N characters — it
-    returns the full string.  Override Cast for CharField output fields to use
-    LEFT(CAST(x AS VARCHAR), N) which behaves as most backends expect.
+    returns the full string.  For CharField output fields we use
+    LEFT((x)::VARCHAR, N) which behaves as most backends expect.  For all
+    other types we use the ``(expr)::type`` shorthand.
     """
     from django.db.models.functions.comparison import Cast
     from django.db.models import CharField
@@ -261,10 +264,15 @@ def _patch_cast_for_duckdb():
         if isinstance(output_field, CharField) and output_field.max_length:
             sql, params = compiler.compile(self.source_expressions[0])
             return (
-                "LEFT(CAST(%s AS VARCHAR), %d)" % (sql, output_field.max_length),
+                "LEFT((%s)::VARCHAR, %d)" % (sql, output_field.max_length),
                 params,
             )
-        return self.as_sql(compiler, connection, **extra_context)
+        return self.as_sql(
+            compiler,
+            connection,
+            template="(%(expressions)s)::%(db_type)s",
+            **extra_context,
+        )
 
     if not hasattr(Cast, "as_duckdb"):
         Cast.as_duckdb = _cast_as_duckdb
