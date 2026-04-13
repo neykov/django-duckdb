@@ -69,6 +69,12 @@ def _patch_json_lookups():
     # Patch compile_json_path_final_key on HasKeyLookup to use ensure_ascii=False
     # for DuckDB.  DuckDB stores Unicode characters as-is; paths with \\uXXXX
     # escape sequences do NOT match keys stored as literal Unicode characters.
+    #
+    # Upstream candidate: Django's compile_json_path_final_key hard-codes
+    # ensure_ascii=True and has no vendor dispatch hook, forcing us to
+    # monkey-patch the method globally (with a vendor check).  Django could
+    # either default to ensure_ascii=False (harmless per JSON spec) or route
+    # this through connection.ops like other vendor-specific SQL generation.
     _orig_compile_final_key = HasKeyLookup.compile_json_path_final_key
 
     def _compile_json_path_final_key_duckdb(self, connection, key_transform):
