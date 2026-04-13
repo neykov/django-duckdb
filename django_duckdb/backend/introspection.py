@@ -1,6 +1,15 @@
+from collections import namedtuple
+
 from django.db import DatabaseError
-from django.db.backends.base.introspection import BaseDatabaseIntrospection, FieldInfo, TableInfo
+from django.db.backends.base.introspection import (
+    BaseDatabaseIntrospection,
+    FieldInfo as BaseFieldInfo,
+    TableInfo as BaseTableInfo,
+)
 from django.db.models import Index
+
+FieldInfo = namedtuple("FieldInfo", [*BaseFieldInfo._fields, "comment"])
+TableInfo = namedtuple("TableInfo", [*BaseTableInfo._fields, "comment"])
 
 
 class DatabaseIntrospection(BaseDatabaseIntrospection):
@@ -55,6 +64,16 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
     # ------------------------------------------------------------------ #
 
     def get_table_list(self, cursor):
+        # Build a comment lookup from duckdb_tables() which exposes comments.
+        table_comments = {}
+        try:
+            cursor.execute(
+                "SELECT table_name, comment FROM duckdb_tables() "
+                "WHERE schema_name = 'main'"
+            )
+            table_comments = {row[0]: row[1] for row in cursor.fetchall()}
+        except Exception:
+            pass
         cursor.execute(
             "SELECT table_name, table_type "
             "FROM information_schema.tables "
@@ -62,7 +81,11 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             "ORDER BY table_name"
         )
         return [
-            TableInfo(row[0], {"BASE TABLE": "t", "VIEW": "v"}.get(row[1], "t"))
+            TableInfo(
+                row[0],
+                {"BASE TABLE": "t", "VIEW": "v"}.get(row[1], "t"),
+                table_comments.get(row[0]),
+            )
             for row in cursor.fetchall()
         ]
 
@@ -92,8 +115,17 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                 raise DatabaseError(
                     "Table '%s' does not exist in schema 'main'." % table_name
                 )
-        # Fetch actual column values to determine display sizes.
-        field_map = {col[0]: col for col in rows}
+        # Build a column comment lookup from duckdb_columns().
+        col_comments = {}
+        try:
+            cursor.execute(
+                "SELECT column_name, comment FROM duckdb_columns() "
+                "WHERE schema_name = 'main' AND table_name = ?",
+                [table_name],
+            )
+            col_comments = {row[0]: row[1] for row in cursor.fetchall()}
+        except Exception:
+            pass
         return [
             FieldInfo(
                 name=row[0],
@@ -105,6 +137,7 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                 null_ok=row[2] == "YES",
                 default=row[3],
                 collation=None,
+                comment=col_comments.get(row[0]),
             )
             for row in rows
         ]

@@ -7,25 +7,19 @@ class DatabaseFeatures(BaseDatabaseFeatures):
 
     # Transactions
     supports_transactions = True
-    atomic_transactions = True
     can_rollback_ddl = True
 
     # DuckDB has no SAVEPOINT syntax
     uses_savepoints = False
     can_release_savepoints = False
 
-    # Timezones: DuckDB stores TIMESTAMP (UTC-naive) and uses AT TIME ZONE
-    # with IANA names (via the bundled ICU extension) for timezone-shifted
-    # extract, trunc, and date/time cast operations.
-    supports_timezones = True
-
     # PKs / sequences
     supports_unspecified_pk = True
 
     # FK constraints are disabled (see schema.py for rationale).
-    # FK constraints are disabled (see schema.py for rationale).
     can_create_inline_fk = False
     supports_foreign_keys = False
+    can_introspect_foreign_keys = False
 
     # DuckDB bug: ALTER TABLE DROP COLUMN is unreliable in transactions —
     # even after DROP INDEX, the catalog still sees the old dependency.
@@ -33,26 +27,14 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     # Our remove_field() always uses _remake_table instead.
     can_alter_table_drop_column = False
 
-    # SELECT ... FOR UPDATE is not supported
-    has_select_for_update = False
-    has_select_for_update_of = False
-    has_select_for_update_nowait = False
-    has_select_for_update_skip_locked = False
-    has_select_for_no_key_update = False
-
     # RETURNING is fully supported
     can_return_columns_from_insert = True
     can_return_rows_from_bulk_insert = True
 
-    # DuckDB LIKE is case-sensitive; ILIKE is the case-insensitive variant
-    has_case_insensitive_like = False
-
     # Native types
     has_native_uuid_field = True
-    has_native_duration_field = False  # stored as BIGINT microseconds
 
     # Compound / window
-    supports_parentheses_in_compound = True
     can_distinct_on_fields = True
     supports_over_clause = True
     supports_frame_range_fixed_distance = True
@@ -61,15 +43,15 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     # Aggregates
     supports_aggregate_filter_clause = True
     supports_aggregate_order_by_clause = True
-    supports_aggregate_distinct_multiple_argument = True
+    # DuckDB does not support COUNT(DISTINCT col1, col2) — multi-column
+    # DISTINCT in aggregates.  STRING_AGG(DISTINCT expr, delim) works but
+    # the general multi-argument form does not.
+    supports_aggregate_distinct_multiple_argument = False
 
     # Nulls ordering
     order_by_nulls_first = True
 
     # JSON
-    supports_json_field = True
-    can_introspect_json_field = True
-    has_json_object_function = True
     supports_json_field_contains = False
 
     # ON CONFLICT
@@ -78,7 +60,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
 
     # Temporal
     supports_temporal_subtraction = True
-    supports_cast_with_precision = True
 
     # DuckDB's GREATEST/LEAST ignore NULL arguments and return the non-null
     # result (same behaviour as PostgreSQL).  Django's test suite has two
@@ -87,14 +68,14 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     greatest_least_ignores_nulls = True
 
     # Misc
-    supports_default_keyword_in_insert = True
     supports_unlimited_charfield = True
     supports_regex_backreferencing = False  # DuckDB uses RE2 (no backreferences)
     requires_literal_defaults = True
-    can_introspect_default = True
+
+    # DuckDB supports COMMENT ON TABLE / COMMENT ON COLUMN
+    supports_comments = True
 
     # Generated columns: DuckDB 1.x supports VIRTUAL but not STORED
-    supports_stored_generated_columns = False
     supports_virtual_generated_columns = True
 
     # Partial indexes not supported in DuckDB 1.x
@@ -111,9 +92,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     # DEFAULT (ALTER SEQUENCE RESTART is not implemented; DROP CASCADE also
     # removes the referencing table).
     supports_sequence_reset = False
-
-    # No DEFERRABLE constraints
-    can_defer_constraint_checks = False
 
     # Embedded DB: test runner must not attempt multiple connections
     test_db_allows_multiple_connections = False
@@ -150,6 +128,9 @@ class DatabaseFeatures(BaseDatabaseFeatures):
         },
         # DuckDB casts floats to strings with trailing decimals (e.g. 4.0 →
         # '4.0') while the test expects PostgreSQL-style '4' formatting.
+        # NOTE: test_distinct_on_stringagg is also auto-skipped by
+        # @skipUnlessDBFeature("supports_aggregate_distinct_multiple_argument")
+        # since we set that to False; listed here for documentation.
         "DuckDB float-to-string cast includes trailing decimal": {
             "aggregation.tests.AggregateTestCase.test_distinct_on_stringagg",
         },
@@ -244,10 +225,8 @@ class DatabaseFeatures(BaseDatabaseFeatures):
             "schema.tests.SchemaTests.test_func_index_json_key_transform_cast",
         },
         # DuckDB requires CREATE SEQUENCE before CREATE TABLE for auto fields,
-        # so create_model always emits 2 statements instead of 1 and the
-        # CREATE SEQUENCE appears first.
+        # so create_model always emits 2 statements instead of 1.
         "DuckDB emits CREATE SEQUENCE before CREATE TABLE for auto fields": {
-            "schema.tests.SchemaTests.test_db_comment_table_unsupported",
             "migrations.test_commands.MigrateTests.test_sqlmigrate_forwards",
         },
         # DuckDB does not preserve VARCHAR(n) — a length-only change (e.g.
@@ -281,16 +260,13 @@ class DatabaseFeatures(BaseDatabaseFeatures):
         "DuckDB does not expose VARCHAR column lengths via introspection": {
             "introspection.tests.IntrospectionTests.test_get_table_description_col_lengths",
         },
-        # FK constraints are disabled (supports_foreign_keys=False), so
-        # get_relations() always returns an empty dict.
-        "DuckDB FK constraints disabled; get_relations returns empty dict": {
-            "introspection.tests.IntrospectionTests.test_get_relations",
-        },
-        # DuckDB FK constraints are disabled; inspectdb cannot detect FK cols.
+        # inspectdb.test_same_relations expects ForeignKey fields from introspected
+        # FK constraints; without FK constraints it produces IntegerField instead.
+        # No applicable decorator (test_attribute_name_not_python_keyword and
+        # test_foreign_key_to_field are auto-skipped by
+        # @skipUnlessDBFeature("can_introspect_foreign_keys")).
         "DuckDB FK constraints disabled; inspectdb shows integer fields not ForeignKey": {
-            "inspectdb.tests.InspectDBTestCase.test_attribute_name_not_python_keyword",
             "inspectdb.tests.InspectDBTestCase.test_same_relations",
-            "inspectdb.tests.InspectDBTestCase.test_foreign_key_to_field",
         },
         # DuckDB does not preserve VARCHAR(n) lengths or GenericIPAddressField
         # type in catalog views, so inspectdb cannot reconstruct those types.

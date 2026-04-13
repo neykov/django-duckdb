@@ -40,10 +40,6 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
     sql_create_unique = "CREATE UNIQUE INDEX %(name)s ON %(table)s (%(columns)s)"
     sql_delete_unique = "DROP INDEX IF EXISTS %(name)s"
 
-    # DuckDB does not support COMMENT ON via ALTER TABLE
-    sql_alter_table_comment = None
-    sql_alter_column_comment = None
-
     _AUTO_FIELD_TYPES = ("AutoField", "BigAutoField", "SmallAutoField")
 
     def _auto_field_sequence_name(self, model, field):
@@ -736,6 +732,9 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         _varchar_re = re.compile(r"\bvarchar\(\d+\)", re.IGNORECASE)
         old_col_sql_norm = _varchar_re.sub("varchar", old_col_sql or "")
         new_col_sql_norm = _varchar_re.sub("varchar", new_col_sql or "")
+        comment_changed = getattr(old_field, "db_comment", None) != getattr(
+            new_field, "db_comment", None
+        )
         if (
             old_field.column == new_field.column
             and old_col_sql_norm == new_col_sql_norm
@@ -744,10 +743,19 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             and bool(old_field.unique) == bool(new_field.unique)
             and old_db_params.get("check") == new_db_params.get("check")
         ):
+            # Column structure unchanged.  If only the comment changed, apply
+            # it via COMMENT ON COLUMN (no need for _remake_table).
+            if comment_changed:
+                self._alter_column_comment(model, new_field)
             return
 
         # All other changes go through _remake_table.
         self._remake_table(model, alter_fields=[(old_field, new_field)])
+
+        # _remake_table drops and recreates the table, losing any column
+        # comments.  Re-apply the comment on the new field if present.
+        if getattr(new_field, "db_comment", None):
+            self._alter_column_comment(model, new_field)
 
         # Rebuild tables with FKs pointing to this field when the type changed.
         # DuckDB enforces strict column types, so FK columns in child tables
@@ -795,6 +803,22 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                         queue.append(dep)
             for related_model in related_models:
                 self._remake_table(related_model)
+
+    def _alter_column_comment(self, model, field):
+        """Issue COMMENT ON COLUMN for a field's db_comment."""
+        comment = getattr(field, "db_comment", None)
+        if comment:
+            comment_sql = self._comment_sql(comment)
+        else:
+            comment_sql = "NULL"
+        self.execute(
+            self.sql_alter_column_comment
+            % {
+                "table": self.quote_name(model._meta.db_table),
+                "column": self.quote_name(field.column),
+                "comment": comment_sql,
+            }
+        )
 
     # ------------------------------------------------------------------ #
     # Constraints                                                          #

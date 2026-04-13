@@ -1,5 +1,4 @@
 import datetime
-import decimal
 import json
 import re
 import uuid
@@ -9,6 +8,11 @@ from django.db import DataError
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.models.constants import OnConflict
 from django.utils import timezone
+
+
+class _InvalidLookup(DataError, ValueError):
+    """Raised for SQL-injection-unsafe lookup_type values."""
+    pass
 
 
 class DatabaseOperations(BaseDatabaseOperations):
@@ -55,15 +59,6 @@ class DatabaseOperations(BaseDatabaseOperations):
 
     def _validate_lookup_type(self, lookup_type):
         if not self._SAFE_LOOKUP_RE.match(lookup_type):
-            # Raise an exception that is both ValueError (caught by the extract
-            # injection test's assertRaises((OperationalError, ValueError))) and
-            # DataError (caught by the trunc injection test's
-            # except (DataError, OperationalError)).
-            from django.db import DataError as _DataError
-
-            class _InvalidLookup(_DataError, ValueError):
-                pass
-
             raise _InvalidLookup(
                 "Invalid lookup_type %r — only alphanumeric characters and "
                 "underscores are allowed." % lookup_type
@@ -308,13 +303,6 @@ class DatabaseOperations(BaseDatabaseOperations):
                 value = value.replace(tzinfo=None)
         return value
 
-    def convert_jsonfield_value(self, value, expression, connection):
-        # Kept for reference but no longer registered in get_db_converters.
-        if isinstance(value, str):
-            import json
-            return json.loads(value)
-        return value
-
     def convert_durationfield_value(self, value, expression, connection):
         if value is not None:
             if isinstance(value, datetime.timedelta):
@@ -461,6 +449,7 @@ class DatabaseOperations(BaseDatabaseOperations):
                 # if never used) to COALESCE(MAX(pk), 0).  Each nextval() call
                 # increments by 1, so calling it (target - current) times is
                 # exactly right.  GREATEST(0, …) guards against negative counts.
+                quoted_seq = seq_name.replace("'", "''")
                 sql.append(
                     "SELECT nextval('%s') FROM generate_series(1, GREATEST(0, "
                     "(SELECT COALESCE(MAX(%s), 0) FROM %s) - "
@@ -469,11 +458,11 @@ class DatabaseOperations(BaseDatabaseOperations):
                     "(SELECT start_value FROM duckdb_sequences() "
                     "WHERE sequence_name = '%s') - 1)));"
                     % (
-                        seq_name,
+                        quoted_seq,
                         self.quote_name(col),
                         self.quote_name(table),
-                        seq_name,
-                        seq_name,
+                        quoted_seq,
+                        quoted_seq,
                     )
                 )
         return sql
@@ -505,8 +494,6 @@ class DatabaseOperations(BaseDatabaseOperations):
         each %s with the formatted value of the matching parameter.
         %% (escaped percent) is preserved as a literal %.
         """
-        import re
-
         # Prefer the actually-executed SQL over the original sql argument, so
         # that execute_wrapper comment / annotation wrappers show up in logs.
         actual_sql = getattr(cursor, "_last_sql", None)

@@ -27,6 +27,14 @@ from django.db import DatabaseError, DataError, IntegrityError, OperationalError
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.utils.asyncio import async_unsafe
 
+# Map DuckDB exception types to Django's database exception hierarchy.
+_EXC_MAP = {
+    duckdb.IntegrityError: IntegrityError,
+    duckdb.DataError: DataError,
+    duckdb.OperationalError: OperationalError,
+    duckdb.DatabaseError: DatabaseError,
+}
+
 from .client import DatabaseClient
 from .creation import DatabaseCreation
 from .features import DatabaseFeatures
@@ -151,19 +159,19 @@ def _patch_json_lookups():
                     sql = "json_extract_string(%s, '$')"
         return sql, params
 
-    if not hasattr(HasKeyLookup, "as_duckdb"):
-        HasKeyLookup.as_duckdb = _has_key_as_duckdb
-    if not hasattr(KeyTransform, "as_duckdb"):
-        KeyTransform.as_duckdb = _key_transform_as_duckdb
-    if not hasattr(KeyTransformExact, "as_duckdb"):
-        KeyTransformExact.as_duckdb = _key_transform_exact_as_duckdb
+    for cls, method in [
+        (HasKeyLookup, _has_key_as_duckdb),
+        (KeyTransform, _key_transform_as_duckdb),
+        (KeyTransformExact, _key_transform_exact_as_duckdb),
+        (KeyTransformIsNull, _key_transform_isnull_as_duckdb),
+    ]:
+        if not hasattr(cls, "as_duckdb"):
+            cls.as_duckdb = method
     # Patch KeyTransformIn to unwrap JSON-encoded IN params for DuckDB.
     _orig_resolve = KeyTransformIn.resolve_expression_parameter
     KeyTransformIn.resolve_expression_parameter = (
         _key_transform_in_resolve_expression_parameter
     )
-    if not hasattr(KeyTransformIsNull, "as_duckdb"):
-        KeyTransformIsNull.as_duckdb = _key_transform_isnull_as_duckdb
 
 
 _patch_json_lookups()
@@ -284,16 +292,10 @@ def _is_transaction_aborted_error(exc):
     return any(phrase in msg for phrase in _ABORTED_PHRASES)
 
 
-# Map DuckDB exception types to Django's database exception hierarchy.
 def _duckdb_exc_to_django(exc):
-    if isinstance(exc, duckdb.IntegrityError):
-        return IntegrityError(*exc.args).with_traceback(exc.__traceback__)
-    if isinstance(exc, duckdb.DataError):
-        return DataError(*exc.args).with_traceback(exc.__traceback__)
-    if isinstance(exc, duckdb.OperationalError):
-        return OperationalError(*exc.args).with_traceback(exc.__traceback__)
-    if isinstance(exc, duckdb.DatabaseError):
-        return DatabaseError(*exc.args).with_traceback(exc.__traceback__)
+    for duckdb_type, django_type in _EXC_MAP.items():
+        if isinstance(exc, duckdb_type):
+            return django_type(*exc.args).with_traceback(exc.__traceback__)
     return exc
 
 
@@ -316,10 +318,16 @@ class CursorWrapper:
     means result sets are sequential (calling execute() replaces the previous
     result), but Django's ORM always consumes results fully (fetchone/fetchall)
     before issuing the next query, so this is safe in practice.
+
+    NOTE: This wrapper shares the underlying DuckDB connection across all
+    CursorWrapper instances in the same thread.  It is NOT safe for concurrent
+    use from multiple threads or async tasks — concurrent execute() calls will
+    clobber each other's result sets.
     """
 
-    def __init__(self, cursor):
+    def __init__(self, cursor, db_wrapper=None):
         self.cursor = cursor
+        self.db_wrapper = db_wrapper
         self._rowcount = -1
         self._closed = False
         # Track last executed SQL (post-conversion) so that execute_wrappers
@@ -366,23 +374,34 @@ class CursorWrapper:
             # DuckDB has no SAVEPOINT support.  When a prior statement failed
             # it marks the entire transaction as aborted.  Subsequent queries
             # then raise "Current transaction is aborted (please ROLLBACK)"
-            # instead of executing.  Detect this condition, roll back to a
-            # clean state, and retry the *current* statement (which is a new,
-            # valid operation that should succeed on its own).
+            # instead of executing.
+            #
+            # Auto-recovery is ONLY safe when Django is NOT inside a managed
+            # transaction (atomic block).  Inside atomic(), silently rolling
+            # back would discard all prior operations in the block and retry
+            # the current query in autocommit mode — breaking transaction
+            # semantics.  In that case, let the error propagate so Django's
+            # transaction management (validate_no_broken_transaction) handles
+            # cleanup.
             if _is_transaction_aborted_error(e):
-                try:
-                    self.cursor.rollback()
-                except Exception:
-                    pass
-                try:
-                    if params is None:
-                        self.cursor.execute(query)
-                    else:
-                        self.cursor.execute(query, params)
-                    self._consume_dml_count()
-                    return
-                except duckdb.DatabaseError as retry_e:
-                    raise _duckdb_exc_to_django(retry_e) from retry_e
+                in_atomic = (
+                    self.db_wrapper is not None
+                    and self.db_wrapper.in_atomic_block
+                )
+                if not in_atomic:
+                    try:
+                        self.cursor.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        if params is None:
+                            self.cursor.execute(query)
+                        else:
+                            self.cursor.execute(query, params)
+                        self._consume_dml_count()
+                        return
+                    except duckdb.DatabaseError as retry_e:
+                        raise _duckdb_exc_to_django(retry_e) from retry_e
             raise _duckdb_exc_to_django(e) from e
 
     def executemany(self, query, params_list):
@@ -560,7 +579,9 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 "settings.DATABASES is improperly configured. "
                 "Please supply the NAME value for the DuckDB backend."
             )
-        return {"database": database}
+        kwargs = {"database": database}
+        kwargs.update(settings.get("OPTIONS", {}))
+        return kwargs
 
     @async_unsafe
     def get_new_connection(self, conn_params):
@@ -598,7 +619,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def create_cursor(self, name=None):
         # Use the main connection directly — NOT connection.cursor().
         # See CursorWrapper docstring for why this matters for transactions.
-        return CursorWrapper(self.connection)
+        return CursorWrapper(self.connection, db_wrapper=self)
 
     # ------------------------------------------------------------------ #
     # Transaction management                                               #
