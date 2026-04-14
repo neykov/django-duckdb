@@ -498,6 +498,9 @@ class CursorWrapper:
         # would sever all subsequent queries on this DatabaseWrapper.
         self._closed = True
 
+    def __iter__(self):
+        return iter(self.cursor.fetchall())
+
     def __enter__(self):
         return self
 

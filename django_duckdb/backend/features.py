@@ -427,6 +427,34 @@ class DatabaseFeatures(BaseDatabaseFeatures):
             # auto-generates a different name for the CHECK constraint.
             "introspection.tests.IntrospectionTests.test_get_constraints",
         },
+        # -- Timezone-aware datetimes with USE_TZ=False --
+        # DuckDB stores DateTimeField as naive TIMESTAMP.  The adapt layer
+        # raises ValueError when given an aware datetime with USE_TZ=False,
+        # because storing it would silently discard the timezone offset.
+        "DuckDB does not support timezone-aware datetimes when USE_TZ is False": {
+            # These tests store aware datetimes with USE_TZ=False and expect
+            # the local time component to round-trip via session timezone.
+            # DuckDB's adapt_datetimefield_value raises ValueError instead.
+            "timezones.tests.LegacyDatabaseTests.test_aware_datetime_in_local_timezone",
+            "timezones.tests.LegacyDatabaseTests.test_aware_datetime_in_local_timezone_with_microsecond",
+            "timezones.tests.LegacyDatabaseTests.test_aware_datetime_in_other_timezone",
+            "timezones.tests.LegacyDatabaseTests.test_aware_datetime_in_utc",
+        },
+        # -- TIMESTAMP column vs TIMESTAMPTZ cursor results --
+        # DuckDB stores DateTimeField as naive TIMESTAMP but
+        # CURRENT_TIMESTAMP returns TIMESTAMPTZ.  Raw cursor results from
+        # TIMESTAMPTZ expressions are tz-aware; the converter handles this
+        # for ORM queries but raw cursor access sees the mismatch.
+        "DuckDB TIMESTAMP column returns naive but TIMESTAMPTZ expressions return aware": {
+            # Expects cursor.fetchall() to return an aware datetime, but
+            # the column is TIMESTAMP so the result is naive.
+            "timezones.tests.NewDatabaseTests.test_cursor_execute_returns_aware_datetime",
+            # Uses override_database_connection_timezone("Europe/Paris")
+            # and expects CURRENT_TIMESTAMP to return with that tzinfo.
+            # DuckDB's session timezone is pinned to UTC in
+            # init_connection_state; no ensure_timezone() override exists.
+            "timezones.tests.NewDatabaseTests.test_cursor_explicit_time_zone",
+        },
         # -- Unique constraint names --
         "DuckDB does not preserve unique constraint names": {
             # Alters a unique=True field to non-unique, then asserts the
