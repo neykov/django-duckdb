@@ -68,6 +68,140 @@ Auto-increment fields use DuckDB sequences (`CREATE SEQUENCE` + `DEFAULT nextval
 
 ---
 
+## Integrating with external data sources
+
+DuckDB can query Parquet, CSV, and JSON files directly without importing data into tables first. This makes it possible to build Django applications that explore and serve external datasets with no ETL pipeline.
+
+### Unmanaged models for external files
+
+When the schema of an external file is known ahead of time, define an unmanaged Django model that points to it:
+
+```python
+class SalesData(models.Model):
+    date = models.DateField()
+    revenue = models.DecimalField(max_digits=12, decimal_places=2)
+    region = models.CharField(max_length=100)
+
+    class Meta:
+        managed = False
+        db_table = "read_parquet('/data/sales/*.parquet')"
+```
+
+Django will not create or migrate this table. DuckDB resolves the file reference at query time, and standard ORM operations work:
+
+```python
+SalesData.objects.filter(region="EMEA").aggregate(total=Sum("revenue"))
+SalesData.objects.order_by("-date")[:100]
+```
+
+This also works with CSV and JSON files:
+
+```python
+class Meta:
+    managed = False
+    db_table = "read_csv('/data/logs.csv', auto_detect=true)"
+```
+
+### Querying unknown schemas with raw SQL
+
+When the file schema is not known in advance — for example, a user-uploaded CSV — use a raw cursor:
+
+```python
+from django.db import connection
+
+def explore_file(path):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT * FROM read_csv_auto(%s) LIMIT 100", [path])
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+    return columns, rows
+```
+
+This bypasses the ORM but gives full access to DuckDB's file-reading functions. Useful for building data exploration UIs where the schema is discovered at runtime.
+
+### Dynamic model generation
+
+For a middle ground — ORM features on top of schema-on-read data — you can generate Django models at runtime by introspecting the file:
+
+```python
+from django.db import models, connection
+
+DUCKDB_TO_DJANGO = {
+    "INTEGER": lambda: models.IntegerField(),
+    "BIGINT": lambda: models.BigIntegerField(),
+    "VARCHAR": lambda: models.TextField(),
+    "DOUBLE": lambda: models.FloatField(),
+    "DATE": lambda: models.DateField(),
+    "TIMESTAMP": lambda: models.DateTimeField(),
+    "BOOLEAN": lambda: models.BooleanField(),
+}
+
+def model_from_parquet(path, model_name="DynamicModel"):
+    with connection.cursor() as cursor:
+        cursor.execute("DESCRIBE SELECT * FROM read_parquet(%s)", [path])
+        columns = cursor.fetchall()
+
+    meta = type("Meta", (), {"managed": False, "db_table": f"read_parquet('{path}')"})
+    attrs = {"__module__": __name__, "Meta": meta}
+
+    for name, dtype, *_ in columns:
+        field_factory = DUCKDB_TO_DJANGO.get(dtype, lambda: models.TextField())
+        attrs[name] = field_factory()
+
+    return type(model_name, (models.Model,), attrs)
+```
+
+```python
+ReportModel = model_from_parquet("/data/quarterly_report.parquet")
+ReportModel.objects.filter(date__year=2025).values("region").annotate(total=Sum("revenue"))
+```
+
+### Building a data catalog
+
+A common pattern is to use strict Django models for catalog metadata (ownership, permissions, tags) while querying the actual data through DuckDB's file functions:
+
+```python
+class DataSource(models.Model):
+    name = models.CharField(max_length=200)
+    path = models.FilePathField(path="/data", recursive=True)
+    format = models.CharField(choices=[("parquet", "Parquet"), ("csv", "CSV")])
+    description = models.TextField(blank=True)
+    owner = models.ForeignKey("auth.User", on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def query(self, sql_where="", limit=100):
+        reader = {"parquet": "read_parquet", "csv": "read_csv_auto"}[self.format]
+        with connection.cursor() as cursor:
+            query = f"SELECT * FROM {reader}('{self.path}')"
+            if sql_where:
+                query += f" WHERE {sql_where}"
+            query += f" LIMIT {int(limit)}"
+            cursor.execute(query)
+            return cursor.description, cursor.fetchall()
+```
+
+Django handles authentication, permissions, and the catalog UI. DuckDB handles the analytical queries over external files. Each layer does what it is good at.
+
+### Querying remote files
+
+DuckDB can also read files from HTTP endpoints and S3-compatible storage:
+
+```python
+class Meta:
+    managed = False
+    db_table = "read_parquet('s3://my-bucket/data/events/*.parquet')"
+```
+
+```python
+class Meta:
+    managed = False
+    db_table = "read_parquet('https://example.com/public/dataset.parquet')"
+```
+
+S3 access requires configuring DuckDB's `httpfs` extension. You can load it at connection time by adding to your database configuration or running `INSTALL httpfs; LOAD httpfs;` via a raw cursor.
+
+---
+
 ## Known limitations and behavioral differences
 
 DuckDB is not a drop-in replacement for PostgreSQL or SQLite. Every place where this backend deviates from standard Django behavior is documented below.

@@ -555,6 +555,16 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "BooleanField": "boolean",
         "CharField": _varchar_column,
         "DateField": "date",
+        # TIMESTAMP (naive), not TIMESTAMPTZ.  PostgreSQL uses TIMESTAMPTZ
+        # because its server-side session timezone lets multiple clients see
+        # values in their own timezone.  DuckDB is embedded (single client),
+        # so that benefit doesn't apply.  TIMESTAMPTZ would also require:
+        # - ensure_timezone() to track Django's TIME_ZONE setting,
+        # - workarounds for ICU LMT offsets corrupting pre-1900 dates,
+        # - a ::TIMESTAMP::TIME cast path (TIMESTAMPTZ→TIME is unsupported),
+        # - pytz.UTC→stdlib normalisation in the converter.
+        # Naive TIMESTAMP with Python-side conversion (see operations.py
+        # adapt/convert_datetimefield_value) avoids all of this.
         "DateTimeField": "timestamp",
         "DecimalField": "decimal(%(max_digits)s, %(decimal_places)s)",
         "DurationField": "interval",
