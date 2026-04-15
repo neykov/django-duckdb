@@ -16,6 +16,7 @@ class _InvalidLookup(DataError, ValueError):
 
 
 class DatabaseOperations(BaseDatabaseOperations):
+    compiler_module = "django_duckdb.backend.compiler"
     cast_char_field_without_max_length = "varchar"
     cast_data_types = {
         "AutoField": "integer",

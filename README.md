@@ -200,6 +200,137 @@ class Meta:
 
 S3 access requires configuring DuckDB's `httpfs` extension. You can load it at connection time by adding to your database configuration or running `INSTALL httpfs; LOAD httpfs;` via a raw cursor.
 
+### Dynamic data sources
+
+The static `db_table` approach works for fixed file paths, but real applications often need to query different files at runtime — for example, per-tenant data warehouses or date-partitioned archives. The `DuckDBManager` and `DuckDBQuerySet` classes let you set the file source dynamically while keeping the full queryset API.
+
+```python
+from django.db import models
+from django_duckdb.models import DuckDBManager
+from django_duckdb.sources import ParquetSource
+
+class SensorReading(models.Model):
+    id = models.BigIntegerField(primary_key=True)
+    timestamp = models.DateTimeField()
+    device_id = models.IntegerField()
+    region = models.CharField(max_length=50)
+    temperature = models.FloatField()
+
+    objects = DuckDBManager(
+        default_source=ParquetSource(
+            "warehouse/sensors/{region}/*.parquet"
+        )
+    )
+
+    class Meta:
+        managed = False
+```
+
+#### Querying with literal file paths
+
+Pass file paths as positional arguments. Single files, globs, and multiple files are all supported:
+
+```python
+# Single file
+SensorReading.objects.from_parquet(
+    "warehouse/sensors/us-east/20260101.parquet"
+).filter(temperature__gt=100).order_by("-timestamp")[:100]
+
+# Glob pattern
+SensorReading.objects.from_parquet(
+    "warehouse/sensors/us-east/*.parquet"
+).filter(device_id=42)
+
+# Multiple files
+SensorReading.objects.from_parquet(
+    "warehouse/sensors/us-east/20260101.parquet",
+    "warehouse/sensors/us-east/20260102.parquet",
+)
+
+# S3
+SensorReading.objects.from_parquet(
+    "s3://my-bucket/warehouse/sensors/us-east/*.parquet"
+)
+```
+
+DuckDB-specific read options can be passed as keyword arguments alongside file paths:
+
+```python
+# CSV with options
+UploadedData.objects.from_csv(
+    "/uploads/user_42/data.csv",
+    header=True,
+    auto_detect=True,
+)
+
+# JSON newline-delimited
+LogEntry.objects.from_json(
+    "/var/log/app/*.jsonl",
+    format="newline_delimited",
+)
+```
+
+#### Querying with pattern substitution
+
+When the manager has a `default_source` with `{placeholder}` patterns, pass keyword arguments to substitute into the pattern:
+
+```python
+# Substitution — fills the {region} placeholder
+SensorReading.objects.from_parquet(region="us-east")
+# -> read_parquet('warehouse/sensors/us-east/*.parquet')
+```
+
+All placeholders must be filled. Missing or extra parameters raise `TypeError`:
+
+```python
+SensorReading.objects.from_parquet()
+# -> TypeError: Pass at least one file path or substitution parameter.
+
+SensorReading.objects.from_parquet(region="us-east", year=2026)
+# -> TypeError: Unknown substitution parameter(s): 'year'
+```
+
+Positional arguments bypass the default pattern entirely — the caller takes full control of which files to query.
+
+#### Composable with the ORM
+
+Once the source is set, all standard queryset operations work: `.filter()`, `.order_by()`, `.values()`, `.aggregate()`, slicing, `.count()`, `.exists()`, and async iteration.
+
+```python
+SensorReading.objects.from_parquet(region="us-east").filter(
+    timestamp__gte="2026-01-01",
+).values("device_id").annotate(
+    avg_temp=models.Avg("temperature")
+).order_by("-avg_temp")[:10]
+```
+
+#### Read-only by design
+
+External file sources do not support writes. `INSERT`, `UPDATE`, and `DELETE` on a source-backed queryset raise `NotSupportedError`:
+
+```python
+SensorReading.objects.from_parquet(region="us-east").delete()
+# -> NotSupportedError: DELETE is not supported on external data sources.
+```
+
+#### Source classes
+
+Three source classes are provided, corresponding to DuckDB's file-reading functions:
+
+| Class | DuckDB function | Import |
+|---|---|---|
+| `ParquetSource` | `read_parquet()` | `from django_duckdb.sources import ParquetSource` |
+| `CsvSource` | `read_csv()` / `read_csv_auto()` | `from django_duckdb.sources import CsvSource` |
+| `JsonSource` | `read_json()` | `from django_duckdb.sources import JsonSource` |
+
+Each accepts a path (string or list of strings), optional `{placeholder}` patterns, and DuckDB-specific options:
+
+```python
+ParquetSource("data/*.parquet", hive_partitioning=True)
+CsvSource("data/{tenant}/export.csv", auto_detect=True)
+JsonSource("logs/*.jsonl", format="newline_delimited")
+```
+
 ---
 
 ## Known limitations and behavioral differences
@@ -501,6 +632,7 @@ The following Django features work but are implemented differently from a native
 | `DISTINCT ON` | Supported |
 | Aggregate `FILTER` clause | Supported |
 | `JSONField` | Supported (VARCHAR extraction, no `__contains`) |
+| Dynamic data sources (`from_parquet` / `from_csv` / `from_json`) | Supported (read-only) |
 | `UUIDField` | Supported (native type) |
 | `BooleanField` | Supported (native type) |
 | `DecimalField` | Supported (division may return float) |
