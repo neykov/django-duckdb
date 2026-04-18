@@ -649,6 +649,28 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     # Connection lifecycle                                                 #
     # ------------------------------------------------------------------ #
 
+    # OPTIONS keys that map to DuckDB pre-connection config (duckdb.connect config=).
+    # These affect the DuckDB engine before any session begins.
+    _CONFIG_OPTIONS = frozenset([
+        "extension_directory",
+        "autoinstall_known_extensions",
+        "autoload_known_extensions",
+    ])
+
+    # OPTIONS keys that are applied as SET statements after connection.
+    _SESSION_OPTIONS = frozenset([
+        "memory_limit",
+        "threads",
+        "temp_directory",
+        "s3_access_key_id",
+        "s3_secret_access_key",
+        "s3_endpoint",
+        "s3_use_ssl",
+        "s3_url_style",
+        "s3_region",
+        "preserve_insertion_order",
+    ])
+
     def get_connection_params(self):
         settings = self.settings_dict
         database = settings.get("NAME") or ":memory:"
@@ -657,8 +679,19 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 "settings.DATABASES is improperly configured. "
                 "Please supply the NAME value for the DuckDB backend."
             )
+        options = settings.get("OPTIONS", {})
+
         kwargs = {"database": database}
-        kwargs.update(settings.get("OPTIONS", {}))
+
+        # read_only is a direct duckdb.connect() kwarg.
+        if "read_only" in options:
+            kwargs["read_only"] = options["read_only"]
+
+        # Pre-connection config options go into the config dict.
+        config = {k: options[k] for k in self._CONFIG_OPTIONS if k in options}
+        if config:
+            kwargs["config"] = config
+
         return kwargs
 
     @async_unsafe
@@ -673,6 +706,28 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # TIMESTAMPTZ-returning expressions (CURRENT_TIMESTAMP, AT TIME ZONE
         # results) must be normalised to UTC wall-clock before stripping tzinfo.
         self.connection.execute("SET TimeZone = 'UTC'")
+
+        options = self.settings_dict.get("OPTIONS", {})
+
+        # Load extensions before applying session settings (e.g. httpfs must be
+        # loaded before S3 credentials can be SET).
+        for ext in options.get("extensions", []):
+            self.connection.execute("LOAD %s" % ext)
+
+        # Apply session settings from OPTIONS.
+        for key in self._SESSION_OPTIONS:
+            if key not in options:
+                continue
+            value = options[key]
+            if isinstance(value, bool):
+                self.connection.execute(
+                    "SET %s = %s" % (key, "true" if value else "false")
+                )
+            elif isinstance(value, (int, float)):
+                self.connection.execute("SET %s = %s" % (key, value))
+            else:
+                escaped = str(value).replace("'", "''")
+                self.connection.execute("SET %s = '%s'" % (key, escaped))
 
         # When USE_TZ=True the backend uses DuckDB's AT TIME ZONE with IANA
         # timezone names (e.g. 'America/New_York').  This requires the ICU
