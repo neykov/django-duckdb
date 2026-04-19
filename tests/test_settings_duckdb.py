@@ -1,11 +1,15 @@
+# File-backed TEST/NAME: Django's TransactionTestCase calls connections.close_all()
+# between tests, which destroys :memory: DuckDB databases (native behaviour).
 DATABASES = {
     "default": {
         "ENGINE": "django_duckdb.backend",
         "NAME": ":memory:",
+        "TEST": {"NAME": "/tmp/django-duckdb-default-test.duckdb"},
     },
     "other": {
         "ENGINE": "django_duckdb.backend",
         "NAME": ":memory:",
+        "TEST": {"NAME": "/tmp/django-duckdb-other-test.duckdb"},
     },
 }
 

@@ -825,11 +825,3 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     def is_in_memory_db(self):
         return self.creation.is_in_memory_db(self.settings_dict["NAME"])
-
-    def close(self):
-        self.validate_thread_sharing()
-        # Closing an in-memory DuckDB connection destroys the database.
-        # Ignore close requests to prevent data loss during tests that call
-        # conn.close() for connection-reset hygiene (TransactionTestCase).
-        if not self.is_in_memory_db():
-            super().close()
