@@ -306,12 +306,32 @@ SensorReading.objects.from_parquet(region="us-east").filter(
 
 #### Read-only by design
 
-External file sources do not support writes. `INSERT`, `UPDATE`, and `DELETE` on a source-backed queryset raise `NotSupportedError`:
+External file sources do not support row-level writes. `INSERT`, `UPDATE`, and `DELETE` on a source-backed queryset raise `NotSupportedError`:
 
 ```python
 SensorReading.objects.from_parquet(region="us-east").delete()
 # -> NotSupportedError: DELETE is not supported on external data sources.
 ```
+
+#### Writing a queryset back to Parquet
+
+`to_parquet(path, **options)` compiles the queryset to SQL and writes the result to a single Parquet file via DuckDB's `COPY ... TO`. Filtering, ordering, and column selection are preserved.
+
+```python
+# Filter out one project's events and rewrite the file.
+(SensorReading.objects
+ .from_parquet(region="us-east")
+ .exclude(device_id=42)
+ .to_parquet("data/cleaned.parquet", compression="zstd"))
+
+# Compact several chunk files into a single ordered output.
+(SensorReading.objects
+ .from_parquet("data/chunks/2026-04-19/*.parquet")
+ .order_by("timestamp")
+ .to_parquet("data/2026-04-19.parquet", compression="zstd"))
+```
+
+Keyword options are passed through to the `COPY` clause (`compression`, `row_group_size`, etc.). The whole result is materialised in memory before being written; for streaming PostgreSQL → Parquet exports use a streaming writer such as `arro3` or `pyarrow` instead.
 
 #### Source classes
 
@@ -633,6 +653,7 @@ The following Django features work but are implemented differently from a native
 | Aggregate `FILTER` clause | Supported |
 | `JSONField` | Supported (VARCHAR extraction, no `__contains`) |
 | Dynamic data sources (`from_parquet` / `from_csv` / `from_json`) | Supported (read-only) |
+| Parquet write (`to_parquet`) | Supported (`COPY ... TO`, in-memory) |
 | `UUIDField` | Supported (native type) |
 | `BooleanField` | Supported (native type) |
 | `DecimalField` | Supported (division may return float) |

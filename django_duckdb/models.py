@@ -25,9 +25,9 @@ Usage::
     SensorReading.objects.from_parquet("path/to/file.parquet").filter(...)
 """
 
-from django.db import models
+from django.db import connections, models
 
-from .sources import CsvSource, JsonSource, ParquetSource
+from .sources import CsvSource, JsonSource, ParquetSource, _format_value
 
 _SOURCE_CLASSES = {
     "parquet": ParquetSource,
@@ -55,6 +55,51 @@ class DuckDBQuerySet(models.QuerySet):
     def from_json(self, *paths, **substitutions):
         """Set the JSON file source for this query."""
         return self._with_source("json", paths, substitutions)
+
+    def to_parquet(self, path, **options):
+        """
+        Write this queryset to a Parquet file via ``COPY (...) TO``.
+
+        Compiles the queryset to SQL and executes
+        ``COPY ({sql}) TO '{path}' (FORMAT PARQUET, ...)`` on the queryset's
+        database alias.  Keyword options are passed through to the COPY
+        clause, e.g. ``compression="zstd"``, ``row_group_size=100_000``.
+
+        Works on both source-backed querysets (``from_parquet(...).to_parquet()``)
+        and managed-table querysets.
+        """
+        if not isinstance(path, str):
+            raise TypeError("to_parquet() path must be a string.")
+
+        qs = self
+        source = getattr(qs, "_duckdb_source", None)
+        if source is not None and not qs.query.values_select:
+            # A source-backed queryset reads from an external file whose
+            # columns match the model's declared fields.  Auto-created
+            # primary keys (``AutoField``/``BigAutoField``) don't exist in
+            # the file, so selecting them would fail at bind time.  Narrow
+            # to concrete non-auto fields by default.
+            real_fields = [
+                f.name for f in qs.model._meta.get_fields()
+                if getattr(f, "concrete", False) and not f.auto_created
+            ]
+            qs = qs.values(*real_fields)
+
+        # Compile via the queryset's actual DB alias, not Query.sql_with_params()
+        # which is hard-coded to DEFAULT_DB_ALIAS.
+        sql, params = qs.query.get_compiler(qs.db).as_sql()
+
+        opt_parts = ["FORMAT PARQUET"]
+        for key, value in options.items():
+            opt_parts.append("%s %s" % (key.upper(), _format_value(value)))
+
+        escaped_path = path.replace("'", "''")
+        copy_sql = "COPY (%s) TO '%s' (%s)" % (
+            sql, escaped_path, ", ".join(opt_parts),
+        )
+
+        with connections[self.db].cursor() as cursor:
+            cursor.execute(copy_sql, params)
 
     def _with_source(self, fmt, paths, kwargs):
         if not paths and not kwargs:
@@ -129,3 +174,6 @@ class DuckDBManager(models.Manager):
 
     def from_json(self, *paths, **substitutions):
         return self.get_queryset().from_json(*paths, **substitutions)
+
+    def to_parquet(self, path, **options):
+        return self.get_queryset().to_parquet(path, **options)

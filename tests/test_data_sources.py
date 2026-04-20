@@ -271,6 +271,24 @@ class JsonFileModel(models.Model):
         app_label = "tests"
 
 
+class AutoIdParquetModel(models.Model):
+    """Unmanaged model whose Parquet source has no ``id`` column.
+
+    Django auto-adds a ``BigAutoField`` PK named ``id``.  The Parquet file
+    only has ``name`` and ``value`` columns, so the default SELECT must
+    skip the auto-created PK.
+    """
+
+    name = models.TextField()
+    value = models.IntegerField()
+
+    objects = DuckDBManager()
+
+    class Meta:
+        managed = False
+        app_label = "tests"
+
+
 class ParquetQueryTests(DjangoTestCase, _TempParquetMixin):
     """Test querying Parquet files through the ORM."""
 
@@ -552,6 +570,133 @@ class QuerySetCloneTests(TestCase):
         qs._duckdb_source = ParquetSource("/data/test.parquet")
         filtered = qs.filter(value__gte=10)
         self.assertIsNotNone(filtered._duckdb_source)
+
+
+class ToParquetTests(DjangoTestCase, _TempParquetMixin):
+    """Test writing querysets back to Parquet via COPY ... TO."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.src_path = os.path.join(self.tmpdir, "src.parquet")
+        self._write_parquet(
+            self.src_path,
+            "SELECT * FROM (VALUES (1, 'alice', 10), (2, 'bob', 20), "
+            "(3, 'charlie', 30)) AS t(id, name, value)",
+        )
+
+    def _read_parquet_rows(self, path):
+        cursor = connection.cursor()
+        cursor.execute("SELECT id, name, value FROM read_parquet('%s') ORDER BY id" % path)
+        return cursor.fetchall()
+
+    def test_basic_write(self):
+        out = os.path.join(self.tmpdir, "out.parquet")
+        ParquetFileModel.objects.from_parquet(self.src_path).to_parquet(out)
+        self.assertTrue(os.path.exists(out))
+        rows = self._read_parquet_rows(out)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0][1], "alice")
+
+    def test_filter_then_write(self):
+        out = os.path.join(self.tmpdir, "filtered.parquet")
+        (ParquetFileModel.objects
+         .from_parquet(self.src_path)
+         .exclude(name="bob")
+         .to_parquet(out))
+        rows = self._read_parquet_rows(out)
+        self.assertEqual([r[1] for r in rows], ["alice", "charlie"])
+
+    def test_order_then_write(self):
+        out = os.path.join(self.tmpdir, "ordered.parquet")
+        (ParquetFileModel.objects
+         .from_parquet(self.src_path)
+         .order_by("-value")
+         .to_parquet(out))
+        cursor = connection.cursor()
+        # Read back in physical row order to confirm ORDER BY was preserved.
+        cursor.execute("SELECT value FROM read_parquet('%s')" % out)
+        values = [row[0] for row in cursor.fetchall()]
+        self.assertEqual(values, [30, 20, 10])
+
+    def test_compression_option(self):
+        out = os.path.join(self.tmpdir, "zstd.parquet")
+        ParquetFileModel.objects.from_parquet(self.src_path).to_parquet(
+            out, compression="zstd"
+        )
+        # Inspect the file metadata to confirm compression codec.
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT DISTINCT compression FROM parquet_metadata('%s')" % out
+        )
+        codecs = [row[0].upper() for row in cursor.fetchall()]
+        self.assertIn("ZSTD", codecs)
+
+    def test_compaction_pattern(self):
+        # Mirrors GlitchTip's _compact_org_date: merge multiple chunk files
+        # into a single ordered output.
+        path2 = os.path.join(self.tmpdir, "src2.parquet")
+        self._write_parquet(
+            path2,
+            "SELECT * FROM (VALUES (4, 'dave', 40), (5, 'eve', 50)) "
+            "AS t(id, name, value)",
+        )
+        out = os.path.join(self.tmpdir, "compacted.parquet")
+        (ParquetFileModel.objects
+         .from_parquet(self.src_path, path2)
+         .order_by("id")
+         .to_parquet(out, compression="zstd"))
+        rows = self._read_parquet_rows(out)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([r[0] for r in rows], [1, 2, 3, 4, 5])
+
+    def test_path_with_single_quote(self):
+        out = os.path.join(self.tmpdir, "it's.parquet")
+        ParquetFileModel.objects.from_parquet(self.src_path).to_parquet(out)
+        self.assertTrue(os.path.exists(out))
+
+    def test_path_must_be_string(self):
+        qs = ParquetFileModel.objects.from_parquet(self.src_path)
+        with self.assertRaises(TypeError):
+            qs.to_parquet(None)
+
+    def test_manager_shortcut(self):
+        out = os.path.join(self.tmpdir, "via_manager.parquet")
+        ParquetFileModel.objects.from_parquet(self.src_path).to_parquet(out)
+        self.assertTrue(os.path.exists(out))
+
+    def test_skips_auto_created_pk_on_source_backed_model(self):
+        # Model's declared columns (name, value) exist in the Parquet, but
+        # Django auto-adds an ``id`` BigAutoField which does not.  A naive
+        # SELECT * would ask DuckDB to bind a non-existent column.
+        src = os.path.join(self.tmpdir, "no_id.parquet")
+        self._write_parquet(
+            src,
+            "SELECT * FROM (VALUES ('alice', 10), ('bob', 20)) AS t(name, value)",
+        )
+        out = os.path.join(self.tmpdir, "no_id_out.parquet")
+        AutoIdParquetModel.objects.from_parquet(src).order_by("value").to_parquet(out)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT name, value FROM read_parquet('%s') ORDER BY value" % out
+        )
+        self.assertEqual(cursor.fetchall(), [("alice", 10), ("bob", 20)])
+
+    def test_explicit_values_overrides_auto_skip(self):
+        # If the caller narrowed the SELECT explicitly, respect that.
+        src = os.path.join(self.tmpdir, "no_id2.parquet")
+        self._write_parquet(
+            src,
+            "SELECT * FROM (VALUES ('alice', 10), ('bob', 20)) AS t(name, value)",
+        )
+        out = os.path.join(self.tmpdir, "only_names.parquet")
+        (AutoIdParquetModel.objects
+         .from_parquet(src)
+         .values("name")
+         .to_parquet(out))
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM read_parquet('%s')" % out)
+        col_names = [d[0] for d in cursor.description]
+        self.assertEqual(col_names, ["name"])
 
 
 if __name__ == "__main__":
