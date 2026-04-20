@@ -55,7 +55,10 @@ def _validate_and_resolve(paths, parameters, kwargs):
 class ParquetSource:
     """Represents a ``read_parquet()`` table function call."""
 
-    def __init__(self, path, hive_partitioning=False, **options):
+    def __init__(self, path, hive_partitioning=None, **options):
+        # ``hive_partitioning=None`` means "let DuckDB decide" (it
+        # auto-detects ``key=value`` directory layouts).  Pass True to
+        # force on, False to opt out — both are emitted into the SQL.
         self.paths = [path] if isinstance(path, str) else list(path)
         self.hive_partitioning = hive_partitioning
         self.options = options
@@ -72,8 +75,8 @@ class ParquetSource:
     def as_sql(self):
         path_expr = _format_path_expr(self.paths)
         opts = dict(self.options)
-        if self.hive_partitioning:
-            opts["hive_partitioning"] = True
+        if self.hive_partitioning is not None:
+            opts["hive_partitioning"] = self.hive_partitioning
         if not opts:
             return "read_parquet(%s)" % path_expr
         parts = ", ".join(

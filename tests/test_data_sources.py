@@ -721,9 +721,10 @@ class ToParquetTests(DjangoTestCase, _TempParquetMixin):
 
 class HivePartitioningTests(DjangoTestCase, _TempParquetMixin):
     """
-    Confirm that ``hive_partitioning=True`` threads through to read_parquet
-    and that DuckDB exposes partition directory components as regular
-    columns the ORM can filter on.
+    DuckDB auto-detects Hive partitioning by default, so a plain
+    ``from_parquet(glob)`` over a ``key=value`` directory tree already
+    surfaces partition columns to the ORM.  These tests pin that down
+    and cover the explicit opt-in / opt-out paths through ParquetSource.
     """
 
     def setUp(self):
@@ -742,34 +743,52 @@ class HivePartitioningTests(DjangoTestCase, _TempParquetMixin):
         )
         self.glob = os.path.join(self.tmpdir, "**", "*.parquet")
 
-    def test_filter_on_partition_column(self):
-        qs = HivePartitionedModel.objects.from_parquet(
-            self.glob, hive_partitioning=True
-        )
+    def test_partition_columns_auto_detected_by_default(self):
+        # No explicit hive_partitioning kwarg — DuckDB detects the
+        # year=YYYY/month=MM layout and surfaces the columns.
+        qs = HivePartitionedModel.objects.from_parquet(self.glob)
         rows = list(
-            qs.filter(year=2026).order_by("id").values_list("id", "name", "year", "month")
+            qs.filter(year=2026)
+            .order_by("id")
+            .values_list("id", "name", "year", "month")
         )
         self.assertEqual(rows, [(1, "alice", 2026, "04"), (2, "bob", 2026, "04")])
 
     def test_filter_on_regular_column_across_partitions(self):
-        qs = HivePartitionedModel.objects.from_parquet(
-            self.glob, hive_partitioning=True
-        )
+        qs = HivePartitionedModel.objects.from_parquet(self.glob)
         rows = list(qs.filter(id=3).values_list("id", "name", "year", "month"))
         self.assertEqual(rows, [(3, "charlie", 2025, "12")])
 
-    def test_generated_sql_includes_hive_partitioning_true(self):
+    def test_explicit_true_passes_through_to_sql(self):
+        # Explicit hive_partitioning=True is redundant under DuckDB's
+        # auto-detect default but must still produce valid SQL with the
+        # option set, for callers that prefer to be explicit.
         qs = HivePartitionedModel.objects.from_parquet(
             self.glob, hive_partitioning=True
         )
         self.assertIn("hive_partitioning=true", qs._duckdb_source.as_sql())
+        rows = list(qs.filter(year=2026).values_list("id"))
+        self.assertEqual(sorted(r[0] for r in rows), [1, 2])
+
+    def test_disable_with_false_hides_partition_columns(self):
+        # Opting out: DuckDB stops projecting the directory components,
+        # so referencing them through the ORM raises a database error.
+        from django.db import DatabaseError
+
+        qs = HivePartitionedModel.objects.from_parquet(
+            self.glob, hive_partitioning=False
+        )
+        self.assertIn("hive_partitioning=false", qs._duckdb_source.as_sql())
+        with self.assertRaises(DatabaseError):
+            list(qs.filter(year=2026))
 
     def test_hive_types_struct_literal(self):
-        # hive_types takes a struct {col: TYPE, ...}.  The source formats the
-        # dict via Python's str(), which DuckDB accepts for struct literals.
+        # hive_types takes a struct {col: TYPE, ...}.  The source formats
+        # the dict via Python's str(), which DuckDB accepts for struct
+        # literals.  Auto-detect handles partition discovery; hive_types
+        # only customises how values are parsed.
         qs = HivePartitionedModel.objects.from_parquet(
             self.glob,
-            hive_partitioning=True,
             hive_types={"year": "INTEGER", "month": "VARCHAR"},
         )
         self.assertIn("hive_types=", qs._duckdb_source.as_sql())
