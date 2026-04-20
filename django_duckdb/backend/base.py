@@ -662,13 +662,22 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "memory_limit",
         "threads",
         "temp_directory",
-        "s3_access_key_id",
-        "s3_secret_access_key",
         "s3_endpoint",
         "s3_use_ssl",
         "s3_url_style",
         "s3_region",
         "preserve_insertion_order",
+    ])
+
+    # S3 credential keys applied via get_s3_credentials().  Kept separate
+    # from _SESSION_OPTIONS so applications can override the dict to supply
+    # rotating credentials (IAM/IRSA) without touching the static session
+    # settings path.  DuckDB accepts these as session state, so they are
+    # applied inside init_connection_state() on every (re)connect.
+    _S3_CREDENTIAL_KEYS = frozenset([
+        "s3_access_key_id",
+        "s3_secret_access_key",
+        "s3_session_token",
     ])
 
     def get_connection_params(self):
@@ -698,6 +707,43 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def get_new_connection(self, conn_params):
         return duckdb.connect(**conn_params)
 
+    def get_s3_credentials(self):
+        """
+        Return a dict of S3 credential values to apply on each (re)connect.
+
+        The default implementation reads static credentials from
+        ``settings_dict["OPTIONS"]``.  Applications needing rotating
+        credentials (IAM/IRSA, instance profiles, STS) should subclass
+        ``DatabaseWrapper`` and override this method — the same shape as
+        overriding ``get_connection_params()`` on other Django backends.
+
+        Recognised keys: ``s3_access_key_id``, ``s3_secret_access_key``,
+        ``s3_session_token``.  Any subset may be returned; missing keys are
+        simply not applied.
+
+        Called from ``init_connection_state()`` because DuckDB accepts S3
+        credentials as session state (``SET s3_access_key_id = ...``)
+        rather than as connection parameters.
+        """
+        options = self.settings_dict.get("OPTIONS", {})
+        return {
+            key: options[key]
+            for key in self._S3_CREDENTIAL_KEYS
+            if key in options
+        }
+
+    def _apply_session_setting(self, key, value):
+        """Apply a single ``SET key = value`` statement, quoting as needed."""
+        if isinstance(value, bool):
+            self.connection.execute(
+                "SET %s = %s" % (key, "true" if value else "false")
+            )
+        elif isinstance(value, (int, float)):
+            self.connection.execute("SET %s = %s" % (key, value))
+        else:
+            escaped = str(value).replace("'", "''")
+            self.connection.execute("SET %s = '%s'" % (key, escaped))
+
     def init_connection_state(self):
         # Always set DuckDB's session timezone to UTC.  DuckDB may inherit the
         # system/ICU locale timezone (e.g. America/Chicago from en_US locale)
@@ -718,16 +764,13 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         for key in self._SESSION_OPTIONS:
             if key not in options:
                 continue
-            value = options[key]
-            if isinstance(value, bool):
-                self.connection.execute(
-                    "SET %s = %s" % (key, "true" if value else "false")
-                )
-            elif isinstance(value, (int, float)):
-                self.connection.execute("SET %s = %s" % (key, value))
-            else:
-                escaped = str(value).replace("'", "''")
-                self.connection.execute("SET %s = '%s'" % (key, escaped))
+            self._apply_session_setting(key, options[key])
+
+        # Apply S3 credentials from get_s3_credentials().  This runs on every
+        # (re)connect so overrides that return rotating credentials (IAM/IRSA)
+        # pick up new values without restarting the process.
+        for key, value in self.get_s3_credentials().items():
+            self._apply_session_setting(key, value)
 
         # When USE_TZ=True the backend uses DuckDB's AT TIME ZONE with IANA
         # timezone names (e.g. 'America/New_York').  This requires the ICU

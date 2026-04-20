@@ -200,6 +200,54 @@ class Meta:
 
 S3 access requires configuring DuckDB's `httpfs` extension. You can load it at connection time by adding to your database configuration or running `INSTALL httpfs; LOAD httpfs;` via a raw cursor.
 
+#### S3 credentials
+
+Static credentials go in `OPTIONS`:
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_duckdb.backend",
+        "NAME": ":memory:",
+        "OPTIONS": {
+            "extensions": ["httpfs"],
+            "s3_region": "us-east-1",
+            "s3_access_key_id": "AKIA...",
+            "s3_secret_access_key": "...",
+        },
+    }
+}
+```
+
+For rotating credentials (IAM/IRSA, instance profiles, STS), subclass `DatabaseWrapper` and override `get_s3_credentials()`. The method is called from `init_connection_state()` on every (re)connect, so each new connection picks up fresh credentials:
+
+```python
+# myapp/db/backend.py
+from django_duckdb.backend.base import DatabaseWrapper as Base
+
+
+class DatabaseWrapper(Base):
+    def get_s3_credentials(self):
+        import boto3
+
+        creds = boto3.Session().get_credentials().get_frozen_credentials()
+        return {
+            "s3_access_key_id": creds.access_key,
+            "s3_secret_access_key": creds.secret_key,
+            "s3_session_token": creds.token,
+        }
+```
+
+```python
+# settings.py
+DATABASES["cold"] = {
+    "ENGINE": "myapp.db.backend",
+    "NAME": ":memory:",
+}
+```
+
+Recognised keys: `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`. Non-credential S3 settings (`s3_region`, `s3_endpoint`, `s3_url_style`, `s3_use_ssl`) continue to live in `OPTIONS` and are applied alongside.
+
 ### Dynamic data sources
 
 The static `db_table` approach works for fixed file paths, but real applications often need to query different files at runtime — for example, per-tenant data warehouses or date-partitioned archives. The `DuckDBManager` and `DuckDBQuerySet` classes let you set the file source dynamically while keeping the full queryset API.
