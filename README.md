@@ -318,6 +318,46 @@ LogEntry.objects.from_json(
 )
 ```
 
+#### Hive-partitioned directories
+
+For Parquet files laid out in Hive-style directories — where directory names encode column values — pass `hive_partitioning=True` and let DuckDB discover partitions from the glob:
+
+```
+events/year=2026/month=04/part-0001.parquet
+events/year=2026/month=05/part-0002.parquet
+events/year=2025/month=12/part-0003.parquet
+```
+
+```python
+class Event(models.Model):
+    id = models.IntegerField(primary_key=True)
+    name = models.TextField()
+    year = models.IntegerField()      # partition column
+    month = models.CharField(...)     # partition column
+
+    objects = DuckDBManager()
+
+    class Meta:
+        managed = False
+
+Event.objects.from_parquet(
+    "s3://bucket/events/**/*.parquet",
+    hive_partitioning=True,
+).filter(year=2026, month="04")
+```
+
+DuckDB surfaces the partition directory components as regular columns, so ORM filters on them behave like filters on any other field and DuckDB prunes unscanned partitions at the scan level — no Python-side enumeration.
+
+To override DuckDB's inferred partition column types, pass `hive_types`:
+
+```python
+Event.objects.from_parquet(
+    "s3://bucket/events/**/*.parquet",
+    hive_partitioning=True,
+    hive_types={"year": "INTEGER", "month": "VARCHAR"},
+)
+```
+
 #### Querying with pattern substitution
 
 When the manager has a `default_source` with `{placeholder}` patterns, pass keyword arguments to substitute into the pattern:
