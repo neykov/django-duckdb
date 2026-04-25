@@ -15,6 +15,7 @@ FK-referencing child tables exist, which breaks _remake_table.  Django still
 validates foreign keys at the application layer.
 """
 
+import contextlib
 import copy
 import datetime
 import re
@@ -180,6 +181,45 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     self.deferred_sql.remove(sql)
             self._drop_sequences(model)
 
+    @contextlib.contextmanager
+    def _user_indexes_dropped(self, table_name, rewrite_sql):
+        """
+        Drop all non-PK user-created indexes on *table_name* on entry,
+        recreate them on exit with each ``CREATE INDEX`` statement passed
+        through ``rewrite_sql(idx_sql) -> str``.
+
+        DuckDB refuses to RENAME a table or column while user-defined
+        indexes reference it.  The rewrite function is responsible for
+        substituting the new name into both the index body and the index
+        name itself — DuckDB's MVCC forbids reusing an index name within
+        the same transaction, so the recreated index must be named
+        differently from the dropped one.
+        """
+        index_sqls = []
+        with self.connection.cursor() as cursor:
+            try:
+                cursor.execute(
+                    "SELECT index_name, sql FROM duckdb_indexes() "
+                    "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
+                    [strip_quotes(table_name)],
+                )
+                for _idx_name, idx_sql in cursor.fetchall():
+                    if idx_sql:
+                        index_sqls.append(idx_sql)
+            except Exception:
+                pass
+        for idx_sql in index_sqls:
+            m = re.search(r"CREATE (?:UNIQUE )?INDEX (\S+)", idx_sql, re.IGNORECASE)
+            if m:
+                idx_name = m.group(1).strip('"')
+                self.execute(
+                    "DROP INDEX IF EXISTS %s" % self.quote_name(idx_name)
+                )
+        yield
+        for idx_sql in index_sqls:
+            idx_sql = idx_sql.rstrip("; ").rstrip(";")
+            self.execute(rewrite_sql(idx_sql))
+
     def alter_db_table(self, model, old_db_table, new_db_table):
         """
         Rename a table.  DuckDB cannot rename a table while user-created
@@ -188,48 +228,12 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         """
         if old_db_table == new_db_table:
             return
-        # Collect user index SQL before dropping them.
-        index_sqls = []
-        with self.connection.cursor() as cursor:
-            try:
-                cursor.execute(
-                    "SELECT index_name, sql FROM duckdb_indexes() "
-                    "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
-                    [strip_quotes(old_db_table)],
-                )
-                for _idx_name, idx_sql in cursor.fetchall():
-                    if idx_sql:
-                        index_sqls.append(idx_sql)
-            except Exception:
-                pass
-        # Drop user indexes.
-        for idx_sql in index_sqls:
-            m = re.search(r"CREATE (?:UNIQUE )?INDEX (\S+)", idx_sql, re.IGNORECASE)
-            if m:
-                idx_name = m.group(1).strip('"')
-                self.execute(
-                    "DROP INDEX IF EXISTS %s" % self.quote_name(idx_name)
-                )
-        # Rename the table.
-        self.execute(
-            self.sql_rename_table
-            % {
-                "old_table": self.quote_name(old_db_table),
-                "new_table": self.quote_name(new_db_table),
-            }
-        )
-        # Recreate indexes on the renamed table.
-        # DuckDB does not allow creating an index with the same name as a
-        # dropped one in the same transaction (MVCC conflict), so we rename
-        # the index by substituting the old table prefix with the new one
-        # in both the index name and the ON <table>(...) clause.
         old_unquoted = strip_quotes(old_db_table)
         new_unquoted = strip_quotes(new_db_table)
-        for idx_sql in index_sqls:
-            # Strip trailing semicolon if present to avoid double-;.
-            idx_sql = idx_sql.rstrip("; ").rstrip(";")
+
+        def rewrite(idx_sql):
             # Replace table name in the ON clause (unquoted in DuckDB output).
-            new_idx_sql = re.sub(
+            idx_sql = re.sub(
                 r"\bON %s\b" % re.escape(old_unquoted),
                 "ON %s" % new_unquoted,
                 idx_sql,
@@ -237,14 +241,21 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             )
             # Replace old table prefix in the index name so the new name
             # doesn't conflict with the just-dropped one.
-            new_idx_sql = re.sub(
+            return re.sub(
                 r"(INDEX )(%s)" % re.escape(old_unquoted),
                 r"\g<1>%s" % new_unquoted,
-                new_idx_sql,
+                idx_sql,
                 flags=re.IGNORECASE,
             )
-            self.execute(new_idx_sql)
-        # Update deferred SQL references to the old table name.
+
+        with self._user_indexes_dropped(old_db_table, rewrite):
+            self.execute(
+                self.sql_rename_table
+                % {
+                    "old_table": self.quote_name(old_db_table),
+                    "new_table": self.quote_name(new_db_table),
+                }
+            )
         for sql in self.deferred_sql:
             if hasattr(sql, "rename_table_references"):
                 sql.rename_table_references(old_db_table, new_db_table)
@@ -648,61 +659,31 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             and self.column_sql(model, old_field) == self.column_sql(model, new_field)
         ):
             table = model._meta.db_table
-            table_unquoted = strip_quotes(table)
-            # Collect all user (non-PK) index SQL before dropping.
-            index_sqls = []
-            with self.connection.cursor() as cursor:
-                try:
-                    cursor.execute(
-                        "SELECT index_name, sql FROM duckdb_indexes() "
-                        "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
-                        [table_unquoted],
-                    )
-                    for _idx_name, idx_sql in cursor.fetchall():
-                        if idx_sql:
-                            index_sqls.append(idx_sql)
-                except Exception:
-                    pass
-            # Drop user indexes so RENAME COLUMN succeeds.
-            for idx_sql in index_sqls:
-                m = re.search(
-                    r"CREATE (?:UNIQUE )?INDEX (\S+)", idx_sql, re.IGNORECASE
-                )
-                if m:
-                    idx_name = m.group(1).strip('"')
-                    self.execute(
-                        "DROP INDEX IF EXISTS %s" % self.quote_name(idx_name)
-                    )
-            # Rename the column.
-            self.execute(
-                self._rename_field_sql(table, old_field, new_field, new_type)
-            )
-            # Update any deferred SQL that references the old column name.
             old_col = old_field.column
             new_col = new_field.column
-            for sql in self.deferred_sql:
-                if hasattr(sql, "rename_column_references"):
-                    sql.rename_column_references(table, old_col, new_col)
-            # Recreate indexes with the old column name replaced by the new.
-            for idx_sql in index_sqls:
-                idx_sql = idx_sql.rstrip("; ").rstrip(";")
-                # Replace column name where it appears as a standalone SQL word
-                # (column list: surrounded by (, ), comma, space).
-                new_idx_sql = re.sub(
+
+            def rewrite(idx_sql):
+                # Replace column name where it appears as a standalone SQL
+                # word (column list: surrounded by (, ), comma, space).
+                idx_sql = re.sub(
                     r"\b%s\b" % re.escape(old_col),
                     new_col,
                     idx_sql,
                     flags=re.IGNORECASE,
                 )
-                # Also replace the column name inside the index name where it is
-                # surrounded by underscores (Django-generated names like
-                # tbl_pink_weight_<hash>_uniq).  This avoids a DuckDB MVCC
-                # conflict that prevents creating an index with the same name as
-                # one that was just dropped in the same transaction.
-                new_idx_sql = new_idx_sql.replace(
-                    "_%s_" % old_col, "_%s_" % new_col
+                # Also replace the column name inside the index name where
+                # it is surrounded by underscores (Django-generated names
+                # like tbl_pink_weight_<hash>_uniq).
+                return idx_sql.replace("_%s_" % old_col, "_%s_" % new_col)
+
+            with self._user_indexes_dropped(table, rewrite):
+                self.execute(
+                    self._rename_field_sql(table, old_field, new_field, new_type)
                 )
-                self.execute(new_idx_sql)
+                # Update any deferred SQL that references the old column name.
+                for sql in self.deferred_sql:
+                    if hasattr(sql, "rename_column_references"):
+                        sql.rename_column_references(table, old_col, new_col)
             return
 
         # If only Python-level attributes changed (e.g., default, help_text)
