@@ -387,8 +387,12 @@ class DatabaseOperations(BaseDatabaseOperations):
             )
         return sql
 
-    def _get_actual_sequence_name(self, table, column):
-        """Return the sequence name currently referenced in a column's DEFAULT."""
+    def _sequence_name_for_column(self, table, column):
+        """
+        Return the sequence name in a column's ``DEFAULT nextval('…')``,
+        or None if the column has no nextval default (or the lookup fails).
+        Shared by ``sequence_reset_sql`` and the schema editor.
+        """
         try:
             with self.connection.cursor() as cursor:
                 cursor.execute(
@@ -397,14 +401,13 @@ class DatabaseOperations(BaseDatabaseOperations):
                     [table, column],
                 )
                 row = cursor.fetchone()
-            if row and row[0]:
-                m = re.search(r"nextval\('([^']+)'\)", row[0])
-                if m:
-                    return m.group(1)
         except Exception:
-            pass
-        # Fallback to canonical name
-        return "%s_%s_seq" % (table, column)
+            return None
+        if row and row[0]:
+            m = re.search(r"nextval\('([^']+)'\)", row[0])
+            if m:
+                return m.group(1)
+        return None
 
     def sequence_reset_sql(self, style, model_list):
         """
@@ -425,7 +428,9 @@ class DatabaseOperations(BaseDatabaseOperations):
                     continue
                 table = model._meta.db_table
                 col = field.column
-                seq_name = self._get_actual_sequence_name(table, col)
+                seq_name = self._sequence_name_for_column(table, col) or (
+                    "%s_%s_seq" % (table, col)
+                )
                 # Advance sequence from its current last_value (or start_value-1
                 # if never used) to COALESCE(MAX(pk), 0).  Each nextval() call
                 # increments by 1, so calling it (target - current) times is

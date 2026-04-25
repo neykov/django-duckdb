@@ -113,21 +113,6 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
     # Sequence helpers                                                     #
     # ------------------------------------------------------------------ #
 
-    def _get_current_sequence_name(self, table, column):
-        """Return the sequence name referenced in a column's DEFAULT, or None."""
-        with self.connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT column_default FROM information_schema.columns "
-                "WHERE table_schema = 'main' AND table_name = ? AND column_name = ?",
-                [table, column],
-            )
-            row = cursor.fetchone()
-        if row and row[0]:
-            m = re.search(r"nextval\('([^']+)'\)", row[0])
-            if m:
-                return m.group(1)
-        return None
-
     def _next_sequence_name(self, table, column):
         """
         Return a sequence name for an auto field that does NOT conflict with
@@ -138,7 +123,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         column = strip_quotes(column)
         primary = "%s_%s_seq" % (table, column)
         alternate = "%s_%s_seq_alt" % (table, column)
-        current = self._get_current_sequence_name(table, column)
+        current = self.connection.ops._sequence_name_for_column(table, column)
         return alternate if current == primary else primary
 
     def _create_sequences(self, model):
