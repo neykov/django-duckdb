@@ -52,41 +52,10 @@ def _validate_and_resolve(paths, parameters, kwargs):
     return [p.format_map({k: str(v) for k, v in kwargs.items()}) for p in paths]
 
 
-class ParquetSource:
-    """Represents a ``read_parquet()`` table function call."""
+class _FileSource:
+    """Base class for ``read_*()`` table function sources."""
 
-    def __init__(self, path, hive_partitioning=None, **options):
-        # ``hive_partitioning=None`` means "let DuckDB decide" (it
-        # auto-detects ``key=value`` directory layouts).  Pass True to
-        # force on, False to opt out — both are emitted into the SQL.
-        self.paths = [path] if isinstance(path, str) else list(path)
-        self.hive_partitioning = hive_partitioning
-        self.options = options
-        self.parameters = _collect_parameters(self.paths)
-
-    def resolve(self, **kwargs):
-        resolved = _validate_and_resolve(self.paths, self.parameters, kwargs)
-        return ParquetSource(
-            resolved[0] if len(resolved) == 1 else resolved,
-            hive_partitioning=self.hive_partitioning,
-            **self.options,
-        )
-
-    def as_sql(self):
-        path_expr = _format_path_expr(self.paths)
-        opts = dict(self.options)
-        if self.hive_partitioning is not None:
-            opts["hive_partitioning"] = self.hive_partitioning
-        if not opts:
-            return "read_parquet(%s)" % path_expr
-        parts = ", ".join(
-            "%s=%s" % (k, _format_value(v)) for k, v in opts.items()
-        )
-        return "read_parquet(%s, %s)" % (path_expr, parts)
-
-
-class CsvSource:
-    """Represents a ``read_csv()`` or ``read_csv_auto()`` table function call."""
+    function = None  # subclasses set the DuckDB read function name
 
     def __init__(self, path, **options):
         self.paths = [path] if isinstance(path, str) else list(path)
@@ -95,15 +64,21 @@ class CsvSource:
 
     def resolve(self, **kwargs):
         resolved = _validate_and_resolve(self.paths, self.parameters, kwargs)
-        return CsvSource(
+        return type(self)(
             resolved[0] if len(resolved) == 1 else resolved,
             **self.options,
         )
 
+    def _function_name(self):
+        return self.function
+
+    def _sql_options(self):
+        return self.options
+
     def as_sql(self):
         path_expr = _format_path_expr(self.paths)
-        func = "read_csv_auto" if self.options.get("auto_detect") else "read_csv"
-        opts = {k: v for k, v in self.options.items() if k != "auto_detect"}
+        opts = self._sql_options()
+        func = self._function_name()
         if not opts:
             return "%s(%s)" % (func, path_expr)
         parts = ", ".join(
@@ -112,31 +87,38 @@ class CsvSource:
         return "%s(%s, %s)" % (func, path_expr, parts)
 
 
-class JsonSource:
+class ParquetSource(_FileSource):
+    """Represents a ``read_parquet()`` table function call."""
+
+    function = "read_parquet"
+
+    def __init__(self, path, hive_partitioning=None, **options):
+        # ``hive_partitioning=None`` means "let DuckDB decide" (it
+        # auto-detects ``key=value`` directory layouts).  Pass True to
+        # force on, False to opt out — both are emitted into the SQL.
+        if hive_partitioning is not None:
+            options["hive_partitioning"] = hive_partitioning
+        super().__init__(path, **options)
+
+
+class CsvSource(_FileSource):
+    """Represents a ``read_csv()`` or ``read_csv_auto()`` table function call."""
+
+    function = "read_csv"
+
+    def _function_name(self):
+        return "read_csv_auto" if self.options.get("auto_detect") else "read_csv"
+
+    def _sql_options(self):
+        return {k: v for k, v in self.options.items() if k != "auto_detect"}
+
+
+class JsonSource(_FileSource):
     """Represents a ``read_json()`` table function call."""
 
+    function = "read_json"
+
     def __init__(self, path, format="auto", **options):
-        self.paths = [path] if isinstance(path, str) else list(path)
-        self.format = format
-        self.options = options
-        self.parameters = _collect_parameters(self.paths)
-
-    def resolve(self, **kwargs):
-        resolved = _validate_and_resolve(self.paths, self.parameters, kwargs)
-        return JsonSource(
-            resolved[0] if len(resolved) == 1 else resolved,
-            format=self.format,
-            **self.options,
-        )
-
-    def as_sql(self):
-        path_expr = _format_path_expr(self.paths)
-        opts = dict(self.options)
-        if self.format != "auto":
-            opts["format"] = self.format
-        if not opts:
-            return "read_json(%s)" % path_expr
-        parts = ", ".join(
-            "%s=%s" % (k, _format_value(v)) for k, v in opts.items()
-        )
-        return "read_json(%s, %s)" % (path_expr, parts)
+        if format != "auto":
+            options["format"] = format
+        super().__init__(path, **options)
