@@ -33,7 +33,3 @@ class PercentileDisc(Aggregate):
 
     def __init__(self, expression, percentile, **extra):
         super().__init__(expression, percentile=percentile, **extra)
-
-    def as_sql(self, compiler, connection, **extra_context):
-        extra_context.setdefault("percentile", self.extra["percentile"])
-        return super().as_sql(compiler, connection, **extra_context)

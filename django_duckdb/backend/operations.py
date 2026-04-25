@@ -56,12 +56,12 @@ class DatabaseOperations(BaseDatabaseOperations):
     # Date / time extraction and truncation                               #
     # ------------------------------------------------------------------ #
 
-    _SAFE_LOOKUP_RE = re.compile(r"^[a-z_]+$", re.IGNORECASE)
+    _SAFE_LOOKUP_RE = re.compile(r"^[a-z_]+$")
 
     def _validate_lookup_type(self, lookup_type):
         if not self._SAFE_LOOKUP_RE.match(lookup_type):
             raise _InvalidLookup(
-                "Invalid lookup_type %r — only alphanumeric characters and "
+                "Invalid lookup_type %r — only lowercase letters and "
                 "underscores are allowed." % lookup_type
             )
 
@@ -306,11 +306,6 @@ class DatabaseOperations(BaseDatabaseOperations):
     def convert_uuidfield_value(self, value, expression, connection):
         if value is not None and not isinstance(value, uuid.UUID):
             return uuid.UUID(str(value))
-        return value
-
-    def convert_jsonfield_value(self, value, expression, connection):
-        if isinstance(value, str):
-            return json.loads(value)
         return value
 
     # ------------------------------------------------------------------ #

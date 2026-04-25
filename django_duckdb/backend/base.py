@@ -83,7 +83,12 @@ def _patch_json_lookups():
             return ".%s" % _json.dumps(key_transform, ensure_ascii=False)
         return _orig_compile_final_key(self, connection, key_transform)
 
-    HasKeyLookup.compile_json_path_final_key = _compile_json_path_final_key_duckdb
+    _compile_json_path_final_key_duckdb._duckdb_patched = True
+
+    if not getattr(
+        HasKeyLookup.compile_json_path_final_key, "_duckdb_patched", False
+    ):
+        HasKeyLookup.compile_json_path_final_key = _compile_json_path_final_key_duckdb
 
     def _key_transform_as_duckdb(self, compiler, connection):
         lhs, params, key_transforms = self.preprocess_lhs(compiler, connection)
@@ -174,10 +179,13 @@ def _patch_json_lookups():
         if not hasattr(cls, "as_duckdb"):
             cls.as_duckdb = method
     # Patch KeyTransformIn to unwrap JSON-encoded IN params for DuckDB.
-    _orig_resolve = KeyTransformIn.resolve_expression_parameter
-    KeyTransformIn.resolve_expression_parameter = (
-        _key_transform_in_resolve_expression_parameter
-    )
+    _key_transform_in_resolve_expression_parameter._duckdb_patched = True
+    if not getattr(
+        KeyTransformIn.resolve_expression_parameter, "_duckdb_patched", False
+    ):
+        KeyTransformIn.resolve_expression_parameter = (
+            _key_transform_in_resolve_expression_parameter
+        )
 
 
 _patch_json_lookups()
@@ -802,12 +810,11 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     # ------------------------------------------------------------------ #
 
     def _set_autocommit(self, autocommit):
-        with self.wrap_database_errors:
-            if not autocommit:
-                # Start a transaction; DuckDB is in autocommit mode by
-                # default and returns to it after commit() / rollback().
+        # DuckDB is in autocommit mode by default and returns to it after
+        # commit() / rollback(), so autocommit=True needs no action.
+        if not autocommit:
+            with self.wrap_database_errors:
                 self.connection.begin()
-            # autocommit=True: already in autocommit mode after commit/rollback.
 
     def _start_transaction_under_autocommit(self):
         self.connection.begin()

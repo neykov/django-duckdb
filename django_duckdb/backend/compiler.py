@@ -62,5 +62,4 @@ class SQLUpdateCompiler(django_compiler.SQLUpdateCompiler):
         return super().as_sql()
 
 
-class SQLAggregateCompiler(django_compiler.SQLAggregateCompiler):
-    pass
+SQLAggregateCompiler = django_compiler.SQLAggregateCompiler
