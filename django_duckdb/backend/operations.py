@@ -454,18 +454,6 @@ class DatabaseOperations(BaseDatabaseOperations):
         return sql
 
     # ------------------------------------------------------------------ #
-    # Last insert id (fallback; normally RETURNING is used instead)       #
-    # ------------------------------------------------------------------ #
-
-    def last_insert_id(self, cursor, table_name, pk_name):
-        # DuckDB has no lastrowid; this is a fallback that should rarely be
-        # reached because can_return_columns_from_insert=True makes Django use
-        # RETURNING instead.
-        seq_name = "%s_%s_seq" % (table_name, pk_name)
-        cursor.execute("SELECT currval(%s)", [seq_name])
-        return cursor.fetchone()[0]
-
-    # ------------------------------------------------------------------ #
     # Misc                                                                 #
     # ------------------------------------------------------------------ #
 
