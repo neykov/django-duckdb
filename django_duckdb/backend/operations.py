@@ -188,12 +188,12 @@ class DatabaseOperations(BaseDatabaseOperations):
 
         # No timezone: the input may be either a TIMESTAMP or a bare TIME.
         # DuckDB cannot DATE_TRUNC a TIME column directly.  Use TRY_CAST: if
-        # the value is already a TIMESTAMP use it as-is; otherwise prepend a
-        # fixed date so a TIME value becomes a parseable TIMESTAMP.
+        # the value is already a TIMESTAMP use it as-is; otherwise pin it to a
+        # fixed date via ``DATE + TIME`` so a TIME value becomes a TIMESTAMP.
         return (
             f"DATE_TRUNC('{lookup_type}', COALESCE("
             f"TRY_CAST(({sql}) AS TIMESTAMP), "
-            f"('2000-01-01 ' || ({sql})::VARCHAR)::TIMESTAMP"
+            f"DATE '2000-01-01' + ({sql})::TIME"
             f"))::TIME",
             params + params,  # sql appears twice
         )
