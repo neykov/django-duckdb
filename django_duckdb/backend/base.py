@@ -11,21 +11,36 @@ import re
 
 import duckdb
 from django.core.exceptions import ImproperlyConfigured
-
-# DuckDB doesn't implement the full DB-API 2.0 exception hierarchy.
-# Django's DatabaseErrorWrapper looks up these types by name on the Database
-# module, so we add the missing ones as aliases.
-if not hasattr(duckdb, "InterfaceError"):
-    duckdb.InterfaceError = duckdb.Error
-
-# DB-API 2.0 requires a Binary constructor; Django's BinaryField calls
-# connection.Database.Binary(value).  DuckDB accepts raw bytes for BLOB
-# columns, so we expose bytes as the Binary type.
-if not hasattr(duckdb, "Binary"):
-    duckdb.Binary = bytes
 from django.db import DatabaseError, DataError, IntegrityError, OperationalError
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.utils.asyncio import async_unsafe
+
+from .client import DatabaseClient
+from .creation import DatabaseCreation
+from .features import DatabaseFeatures
+from .introspection import DatabaseIntrospection
+from .operations import DatabaseOperations
+from .schema import DatabaseSchemaEditor
+
+
+def _install_dbapi_aliases():
+    """
+    Add DB-API 2.0 names that DuckDB does not ship with.
+
+    Django's DatabaseErrorWrapper looks up exception types by name on the
+    Database module (``connection.Database.InterfaceError`` etc.), and
+    BinaryField calls ``connection.Database.Binary(value)``.  Aliasing the
+    missing names onto the duckdb module avoids AttributeErrors at runtime.
+    DuckDB accepts raw bytes for BLOB columns, so ``bytes`` works as Binary.
+    """
+    if not hasattr(duckdb, "InterfaceError"):
+        duckdb.InterfaceError = duckdb.Error
+    if not hasattr(duckdb, "Binary"):
+        duckdb.Binary = bytes
+
+
+_install_dbapi_aliases()
+
 
 # Map DuckDB exception types to Django's database exception hierarchy.
 _EXC_MAP = {
@@ -34,13 +49,6 @@ _EXC_MAP = {
     duckdb.OperationalError: OperationalError,
     duckdb.DatabaseError: DatabaseError,
 }
-
-from .client import DatabaseClient
-from .creation import DatabaseCreation
-from .features import DatabaseFeatures
-from .introspection import DatabaseIntrospection
-from .operations import DatabaseOperations
-from .schema import DatabaseSchemaEditor
 
 # ------------------------------------------------------------------ #
 # JSON field lookup patches                                           #
