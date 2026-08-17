@@ -1,5 +1,7 @@
 # django-duckdb
 
+> ⚠️ **Proof of concept — not production-ready.** A functional POC that has had only limited testing.
+
 A Django database backend for [DuckDB](https://duckdb.org/) — an embedded analytical database with native support for boolean, UUID, JSON, decimal, date/time types, window functions, CTEs, `RETURNING`, and much more.
 
 ## Requirements
