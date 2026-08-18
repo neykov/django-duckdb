@@ -2,14 +2,38 @@
 name = "django-duckdb"
 version = "0.1.0"
 description = "DuckDB backend for Django"
+readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
+authors = [
+    { name = "Svetoslav Neykov", email = "svetoslav@neykov.name" },
+]
+keywords = ["django", "duckdb", "orm", "database", "backend", "parquet", "analytics", "olap"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+]
 dependencies = [
     "django>=5.2",
     "duckdb>=1.0",
     "pytz>=2026.1.post1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/neykov/django-duckdb"
+Issues = "https://github.com/neykov/django-duckdb/issues"
+Source = "https://github.com/neykov/django-duckdb"
 
 [build-system]
 requires = ["hatchling"]
