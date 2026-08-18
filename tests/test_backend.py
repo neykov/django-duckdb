@@ -24,7 +24,9 @@ if not settings.configured:
 
 from unittest import TestCase
 
-from django_duckdb.backend.base import DatabaseWrapper
+from django.core.management.color import no_style
+
+from django_duckdb.backend.base import DatabaseWrapper, _parse_version
 
 
 def _make_wrapper(options=None, wrapper_cls=DatabaseWrapper):
@@ -196,3 +198,211 @@ class S3CredentialsAppliedOnConnectTests(TestCase):
 
         self.assertEqual(first, "key-1")
         self.assertEqual(second, "key-2")
+
+
+class ParseVersionTests(TestCase):
+    """Every shape DuckDB reports a version in parses to a comparable tuple."""
+
+    def test_package_version(self):
+        self.assertEqual(_parse_version("1.5.1"), (1, 5, 1))
+        self.assertEqual(_parse_version("2.0.0"), (2, 0, 0))
+
+    def test_package_dev_version(self):
+        self.assertEqual(_parse_version("1.6.0.dev343"), (1, 6, 0))
+
+    def test_engine_version(self):
+        self.assertEqual(_parse_version("v1.5.1"), (1, 5, 1))
+        self.assertEqual(_parse_version("v2.0.0"), (2, 0, 0))
+        self.assertEqual(_parse_version("v1.6.0-dev11364"), (1, 6, 0))
+
+    def test_missing_patch(self):
+        self.assertEqual(_parse_version("v2.0"), (2, 0, 0))
+
+    def test_unparseable(self):
+        self.assertIsNone(_parse_version(""))
+        self.assertIsNone(_parse_version(None))
+        self.assertIsNone(_parse_version("unknown"))
+
+
+class DatabaseVersionTests(TestCase):
+    """get_database_version() reports the embedded engine's version."""
+
+    def test_matches_the_engine(self):
+        wrapper = _make_wrapper()
+        try:
+            wrapper.ensure_connection()
+            reported = wrapper.connection.execute("SELECT version()").fetchone()[0]
+            self.assertEqual(wrapper.get_database_version(), _parse_version(reported))
+        finally:
+            wrapper.close()
+
+    def test_meets_the_declared_minimum(self):
+        wrapper = _make_wrapper()
+        try:
+            # connect() runs check_database_version_supported(), so reaching
+            # this point already proves the check passed; assert explicitly so
+            # the intent survives a refactor of init_connection_state().
+            wrapper.ensure_connection()
+            self.assertGreaterEqual(
+                wrapper.get_database_version(),
+                wrapper.features.minimum_database_version,
+            )
+        finally:
+            wrapper.close()
+
+
+class TransactionInvalidationPolicyTests(TestCase):
+    """
+    DuckDB 2.0 invalidates a transaction on any error; 1.x tolerated parser,
+    binder and catalog errors.  The backend restores the 1.x behaviour.
+    """
+
+    setting = "default_transaction_invalidation_policy"
+
+    def _policy(self, wrapper):
+        rows = wrapper.connection.execute(
+            "SELECT value FROM duckdb_settings() WHERE name = ?", [self.setting]
+        ).fetchall()
+        return rows[0][0] if rows else None
+
+    def test_syntactic_errors_do_not_invalidate_by_default(self):
+        wrapper = _make_wrapper()
+        try:
+            wrapper.ensure_connection()
+            if not wrapper._has_setting(self.setting):
+                self.skipTest("DuckDB < 2.0 has no invalidation policy setting")
+            self.assertEqual(
+                self._policy(wrapper), "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"
+            )
+        finally:
+            wrapper.close()
+
+    def test_options_override_the_default(self):
+        wrapper = _make_wrapper(
+            {"default_transaction_invalidation_policy": "ALL_ERRORS_INVALIDATE_TRANSACTION"}
+        )
+        try:
+            wrapper.ensure_connection()
+            if not wrapper._has_setting(self.setting):
+                self.skipTest("DuckDB < 2.0 has no invalidation policy setting")
+            self.assertEqual(
+                self._policy(wrapper), "ALL_ERRORS_INVALIDATE_TRANSACTION"
+            )
+        finally:
+            wrapper.close()
+
+    def test_catalog_error_leaves_the_transaction_usable(self):
+        wrapper = _make_wrapper()
+        try:
+            wrapper.ensure_connection()
+            conn = wrapper.connection
+            conn.execute("CREATE TABLE t (a INTEGER)")
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO t VALUES (1)")
+            with self.assertRaises(Exception):
+                conn.execute("SELECT * FROM does_not_exist")
+            self.assertEqual(conn.execute("SELECT count(*) FROM t").fetchone(), (1,))
+            conn.execute("COMMIT")
+        finally:
+            wrapper.close()
+
+
+class StorageCompatibilityVersionTests(TestCase):
+    """
+    DuckDB 2.0 writes a storage format 1.x cannot read; the option pins it.
+    """
+
+    def test_passed_to_connect_as_config(self):
+        wrapper = _make_wrapper({"storage_compatibility_version": "v1.2.0"})
+        params = wrapper.get_connection_params()
+        self.assertEqual(params["config"], {"storage_compatibility_version": "v1.2.0"})
+
+    def test_applied_to_the_connection(self):
+        wrapper = _make_wrapper({"storage_compatibility_version": "v1.2.0"})
+        try:
+            wrapper.ensure_connection()
+            value = wrapper.connection.execute(
+                "SELECT current_setting('storage_compatibility_version')"
+            ).fetchone()[0]
+            self.assertEqual(value, "v1.2.0")
+        finally:
+            wrapper.close()
+
+    def test_absent_by_default(self):
+        self.assertNotIn("config", _make_wrapper().get_connection_params())
+
+
+class SequenceResetTests(TestCase):
+    """setval() (DuckDB 2.0+) rewinds a sequence a table column still uses."""
+
+    def _wrapper_with_sequence(self):
+        wrapper = _make_wrapper()
+        wrapper.ensure_connection()
+        wrapper.connection.execute("CREATE SEQUENCE tbl_id_seq START 1")
+        wrapper.connection.execute(
+            "CREATE TABLE tbl (id BIGINT DEFAULT nextval('tbl_id_seq'), v INTEGER)"
+        )
+        return wrapper
+
+    def test_feature_flag_follows_setval_availability(self):
+        wrapper = _make_wrapper()
+        try:
+            wrapper.ensure_connection()
+            self.assertEqual(
+                wrapper.features.supports_sequence_reset, wrapper.supports_setval
+            )
+        finally:
+            wrapper.close()
+
+    def test_flush_restarts_the_sequence(self):
+        wrapper = self._wrapper_with_sequence()
+        try:
+            if not wrapper.supports_setval:
+                self.skipTest("DuckDB < 2.0 has no setval()")
+            wrapper.connection.execute("INSERT INTO tbl (v) VALUES (1), (2), (3)")
+            sql = wrapper.ops.sql_flush(no_style(), ["tbl"], reset_sequences=True)
+            for statement in sql:
+                wrapper.connection.execute(statement)
+            wrapper.connection.execute("INSERT INTO tbl (v) VALUES (9)")
+            self.assertEqual(
+                wrapper.connection.execute("SELECT id FROM tbl").fetchall(), [(1,)]
+            )
+        finally:
+            wrapper.close()
+
+    def test_flush_without_setval_leaves_the_sequence_alone(self):
+        wrapper = self._wrapper_with_sequence()
+        try:
+            if wrapper.supports_setval:
+                self.skipTest("DuckDB 2.0+ resets sequences on flush")
+            sql = wrapper.ops.sql_flush(no_style(), ["tbl"], reset_sequences=True)
+            self.assertEqual(sql, ['DELETE FROM "tbl";'])
+        finally:
+            wrapper.close()
+
+    def test_sequence_name_is_read_from_the_column_default(self):
+        wrapper = self._wrapper_with_sequence()
+        try:
+            self.assertEqual(
+                wrapper.ops._sequence_names_for_tables(["tbl"]), ["tbl_id_seq"]
+            )
+            self.assertEqual(
+                wrapper.ops._sequence_names_for_columns(
+                    [{"table": "tbl", "column": "id"}]
+                ),
+                ["tbl_id_seq"],
+            )
+        finally:
+            wrapper.close()
+
+    def test_columns_without_a_sequence_are_skipped(self):
+        wrapper = self._wrapper_with_sequence()
+        try:
+            self.assertEqual(
+                wrapper.ops._sequence_names_for_columns(
+                    [{"table": "tbl", "column": None}, {"table": "tbl", "column": "v"}]
+                ),
+                [],
+            )
+        finally:
+            wrapper.close()

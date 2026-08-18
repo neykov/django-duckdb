@@ -14,6 +14,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError, DataError, IntegrityError, OperationalError
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.utils.asyncio import async_unsafe
+from django.utils.functional import cached_property
 
 from .client import DatabaseClient
 from .creation import DatabaseCreation
@@ -40,6 +41,20 @@ def _install_dbapi_aliases():
 
 
 _install_dbapi_aliases()
+
+
+# Matches every shape DuckDB reports a version in: the Python package version
+# ("1.5.1", "2.0.0", "1.6.0.dev343") and the engine's own version() output
+# ("v1.5.1", "v2.0.0", "v1.6.0-dev11364").
+_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def _parse_version(raw):
+    """Return *raw* as a (major, minor, patch) tuple, or None if unparseable."""
+    match = _VERSION_RE.match(raw or "")
+    if not match:
+        return None
+    return tuple(int(part) if part else 0 for part in match.groups())
 
 
 # Map DuckDB exception types to Django's database exception hierarchy.
@@ -671,6 +686,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "extension_directory",
         "autoinstall_known_extensions",
         "autoload_known_extensions",
+        # DuckDB 2.0 defaults this to "latest", which writes the v2.0.0
+        # storage format that DuckDB 1.x cannot read.  Pin it (e.g. to
+        # "v1.2.0") to keep a database file readable by older clients.
+        "storage_compatibility_version",
     ])
 
     # OPTIONS keys that are applied as SET statements after connection.
@@ -695,6 +714,55 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "s3_secret_access_key",
         "s3_session_token",
     ])
+
+    # ------------------------------------------------------------------ #
+    # Version and capability detection                                     #
+    # ------------------------------------------------------------------ #
+
+    def get_database_version(self):
+        return self.duckdb_version
+
+    @cached_property
+    def duckdb_version(self):
+        """
+        The engine version as a (major, minor, patch) tuple.
+
+        DuckDB is embedded, so the engine is the ``duckdb`` package itself and
+        no query is needed in the normal case.  Builds whose ``__version__``
+        does not parse fall back to asking the engine.
+        """
+        version = _parse_version(getattr(duckdb, "__version__", ""))
+        if version is None:
+            with self.temporary_connection() as cursor:
+                cursor.execute("SELECT version()")
+                version = _parse_version(cursor.fetchone()[0])
+        return version or (0, 0, 0)
+
+    @cached_property
+    def supports_setval(self):
+        """
+        True when the engine ships ``setval()`` for sequences (DuckDB 2.0+).
+
+        Probed from the function catalog rather than compared against
+        ``duckdb_version``: 2.0 preview builds still report themselves as
+        1.6.0-dev, and would be misread by a version comparison.
+        """
+        with self.temporary_connection() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM duckdb_functions() WHERE function_name = 'setval'"
+            )
+            return cursor.fetchone() is not None
+
+    def _has_setting(self, name):
+        """True when *name* is a known DuckDB setting on this build."""
+        rows = self.connection.execute(
+            "SELECT 1 FROM duckdb_settings() WHERE name = ?", [name]
+        ).fetchall()
+        return bool(rows)
+
+    # ------------------------------------------------------------------ #
+    # Connection parameters                                                #
+    # ------------------------------------------------------------------ #
 
     def get_connection_params(self):
         settings = self.settings_dict
@@ -771,6 +839,25 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
         options = self.settings_dict.get("OPTIONS", {})
 
+        # DuckDB 2.0 invalidates the whole transaction on *any* statement
+        # error.  DuckDB 1.x only did so for errors raised while touching data
+        # (constraint violations, conflicts); a parser, binder or catalog error
+        # left the transaction usable.  Both Django and this backend rely on
+        # that tolerance — schema.py probes for columns and sequences inside a
+        # migration's transaction and falls back when the probe fails — so
+        # restore the 1.x semantics unless the project asked for something
+        # else via OPTIONS.
+        #
+        # Applied outside _SESSION_OPTIONS because the setting only exists on
+        # DuckDB 2.0+: a project that configures it must still be able to run
+        # against 1.x, where there is nothing to configure.
+        policy = "default_transaction_invalidation_policy"
+        if self._has_setting(policy):
+            self._apply_session_setting(
+                policy,
+                options.get(policy, "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"),
+            )
+
         # Load extensions before applying session settings (e.g. httpfs must be
         # loaded before S3 credentials can be SET).
         for ext in options.get("extensions", []):
@@ -790,8 +877,8 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
         # When USE_TZ=True the backend uses DuckDB's AT TIME ZONE with IANA
         # timezone names (e.g. 'America/New_York').  This requires the ICU
-        # extension, which is bundled with DuckDB 1.x and auto-loaded, but may
-        # be absent in unusual builds.  Fail fast with a clear message.
+        # extension, which is bundled with DuckDB and auto-loaded, but may be
+        # absent in unusual builds.  Fail fast with a clear message.
         from django.conf import settings as django_settings
         if getattr(django_settings, "USE_TZ", False):
             try:
@@ -803,9 +890,13 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 raise ImproperlyConfigured(
                     "DuckDB's ICU extension is required for USE_TZ=True "
                     "(it enables named IANA timezone support via AT TIME ZONE). "
-                    "The extension is bundled with DuckDB 1.x and should load "
+                    "The extension is bundled with DuckDB and should load "
                     "automatically. Check your DuckDB installation."
                 )
+
+        # Runs check_database_version_supported() against
+        # features.minimum_database_version.
+        super().init_connection_state()
 
     @async_unsafe
     def create_cursor(self, name=None):

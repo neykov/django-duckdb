@@ -8,7 +8,7 @@ A Django database backend for [DuckDB](https://duckdb.org/) — an embedded anal
 
 - Python 3.12+
 - Django 5.2+
-- duckdb 1.0+
+- duckdb 1.0+ — tested against 1.5.x and the 2.0 preview (see [DuckDB version support](#duckdb-version-support))
 
 ## Installation
 
@@ -59,6 +59,34 @@ DATABASES = {
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True   # Supported: datetimes stored as UTC, timezone shifts via AT TIME ZONE
 ```
+
+## DuckDB version support
+
+The backend runs on DuckDB 1.x and on the 2.0 preview builds. It detects what
+the engine can do rather than comparing version numbers — 2.0 previews still
+report themselves as `1.6.0-dev` — so moving between them needs no
+configuration. `connection.get_database_version()` returns the engine version
+as a `(major, minor, patch)` tuple.
+
+Two DuckDB 2.0 changes are visible in day-to-day use:
+
+- **Sequences can be reset.** 2.0 adds `setval()`, so `manage.py flush`
+  restarts primary keys and `manage.py sqlsequencereset`, `loaddata` and
+  `TransactionTestCase.reset_sequences` all work. On 1.x none of that is
+  possible — see [Auto-increment via sequences](#auto-increment-via-sequences).
+
+- **A database file written by DuckDB 2.0 cannot be opened by DuckDB 1.x.**
+  2.0 defaults to the new v2.0.0 storage format; pin it if an older client
+  needs to read the file:
+
+  ```python
+  "OPTIONS": {"storage_compatibility_version": "v1.2.0"}
+  ```
+
+On 2.0 the backend also sets `default_transaction_invalidation_policy` to
+`SYNTACTIC_ERRORS_DO_NOT_INVALIDATE`, which keeps DuckDB 1.x's behaviour of
+leaving a transaction usable after a failed catalog probe — the migration code
+depends on it. Set the option yourself to take 2.0's stricter default instead.
 
 ## Running migrations
 
@@ -507,7 +535,7 @@ DuckDB stores `TIMESTAMP` without timezone information, but the backend implemen
 
 ### Transaction error recovery
 
-When a SQL statement fails inside a DuckDB transaction, DuckDB **automatically rolls back the transaction** and returns to autocommit mode. PostgreSQL instead keeps the transaction open in an error state until you issue a `ROLLBACK`.
+When a SQL statement fails inside a DuckDB transaction, DuckDB **automatically rolls back the transaction** and returns to autocommit mode. (Which errors do this differs between DuckDB versions — see [DuckDB version support](#duckdb-version-support).) PostgreSQL instead keeps the transaction open in an error state until you issue a `ROLLBACK`.
 
 This backend silently rolls back and resumes rather than letting Django raise `TransactionManagementError` ("You can't execute queries until the end of the 'atomic' block"). Code that catches an exception inside `atomic()` and continues querying will find a new, empty transaction rather than the broken one.
 
@@ -548,7 +576,7 @@ CREATE TABLE "myapp_mymodel" (
 **Consequences:**
 
 - `manage.py sqlmigrate` output starts with `CREATE SEQUENCE` before `CREATE TABLE`.
-- **Sequences cannot be reset after `flush`.** `manage.py flush` deletes all rows but post-flush PKs continue from the last sequence value rather than restarting at 1. `ALTER SEQUENCE … RESTART` is not yet implemented in DuckDB, and `DROP SEQUENCE CASCADE` would also drop the referencing table. `supports_sequence_reset = False`.
+- **Sequences cannot be reset after `flush` on DuckDB 1.x.** `manage.py flush` deletes all rows but post-flush PKs continue from the last sequence value rather than restarting at 1. `ALTER SEQUENCE … RESTART` is not implemented on 1.x, and `DROP SEQUENCE CASCADE` would also drop the referencing table, so `supports_sequence_reset = False` there. DuckDB 2.0's `setval()` lifts this — see [DuckDB version support](#duckdb-version-support).
 - `connection.ops.last_insert_id()` relies on `RETURNING id` (via `can_return_columns_from_insert`), not `cursor.lastrowid`.
 
 ---
@@ -753,7 +781,7 @@ The following Django features work but are implemented differently from a native
 | Timezone-aware datetimes | Supported (`AT TIME ZONE` via ICU; stored as UTC-naive `TIMESTAMP`) |
 | Regex backreferences | **Not supported** (RE2 engine) |
 | SHA224 / SHA384 / SHA512 | **Not supported** |
-| Sequence reset after flush | **Not supported** |
+| Sequence reset after flush | Supported on DuckDB 2.0+ (`setval()`); **not supported** on 1.x |
 | `inspectdb` FK detection | **Not supported** |
 | VARCHAR(n) length in catalog | **Not supported** |
 | `assertNumQueries` counts BEGIN | **Not supported** |
@@ -776,3 +804,15 @@ uv run python runtests.py --settings=tests.test_settings_duckdb \
 uv run python runtests.py --settings=tests.test_settings_sqlite basic
 uv run python runtests.py --settings=tests.test_settings_duckdb basic
 ```
+
+To run the suite against a DuckDB 2.0 preview build, install the pre-release
+and run the same commands:
+
+```bash
+uv pip install --prerelease=allow duckdb   # or: pip install --pre duckdb
+```
+
+Preview builds are nightlies of DuckDB's main branch, so they report themselves
+as `1.6.0-devN` and the extension repository has no matching build for them —
+anything that needs `httpfs` (the S3 tests) fails to auto-install its extension
+on a preview build.

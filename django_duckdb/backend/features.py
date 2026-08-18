@@ -91,11 +91,14 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     # DuckDB uses qmark (?) paramstyle, not pyformat (%(name)s).
     supports_paramstyle_pyformat = False
 
-    # DuckDB cannot reset a sequence while it is referenced by a table column
-    # DEFAULT (ALTER SEQUENCE RESTART is not implemented; DROP CASCADE also
-    # removes the referencing table).
+    # DuckDB 2.0 added setval(), which rewinds a sequence in place.  On 1.x
+    # there is no way to reset a sequence that a table column references
+    # through DEFAULT nextval(): ALTER SEQUENCE RESTART is not implemented and
+    # DROP SEQUENCE CASCADE would take the referencing table with it.
     # https://duckdb.org/docs/sql/statements/create_sequence
-    supports_sequence_reset = False
+    @cached_property
+    def supports_sequence_reset(self):
+        return self.connection.supports_setval
 
     # Embedded DB: test runner must not attempt multiple connections
     test_db_allows_multiple_connections = False

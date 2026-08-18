@@ -362,17 +362,101 @@ class DatabaseOperations(BaseDatabaseOperations):
             sql.extend(self._sequence_reset_sql(style, tables))
         return sql
 
+    def _sequence_start_sql(self, seq_name):
+        """SQL expression yielding the declared START value of *seq_name*."""
+        return (
+            "(SELECT start_value FROM duckdb_sequences() "
+            "WHERE sequence_name = '%s')" % seq_name.replace("'", "''")
+        )
+
+    def _setval_sql(self, seq_name, value_sql):
+        """
+        SQL that makes the next nextval() on *seq_name* return *value_sql*.
+
+        ``setval()`` was added in DuckDB 2.0; callers must check
+        ``connection.supports_setval`` first.  The third argument (is_called)
+        is false so the value is handed out as-is rather than incremented.
+        """
+        return "SELECT setval('%s', %s, false);" % (
+            seq_name.replace("'", "''"),
+            value_sql,
+        )
+
+    def _sequence_names_for_tables(self, tables):
+        """
+        Return the name of every sequence *tables* draw their column defaults
+        from.
+
+        Read out of the column defaults rather than derived from the table and
+        column names: _remake_table() alternates between ``t_c_seq`` and
+        ``t_c_seq_alt``, so the canonical name is not always the one in use.
+        """
+        tables = list(tables)
+        if not tables:
+            return []
+        placeholders = ", ".join(["?"] * len(tables))
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT column_default FROM information_schema.columns "
+                "WHERE table_schema = 'main' AND column_default IS NOT NULL "
+                "AND table_name IN (%s)" % placeholders,
+                tables,
+            )
+            defaults = [row[0] for row in cursor.fetchall()]
+        names = []
+        for default in defaults:
+            match = re.search(r"nextval\('([^']+)'\)", default)
+            if match:
+                names.append(match.group(1))
+        return names
+
+    def _sequence_names_for_columns(self, sequences):
+        """
+        Return the sequence name behind each ``{"table", "column"}`` entry.
+
+        Entries whose column has no sequence behind it (a UUID or natural
+        primary key, or the ``column: None`` placeholder Django emits for m2m
+        tables) contribute nothing.
+        """
+        names = []
+        for seq in sequences:
+            if not seq.get("column"):
+                continue
+            seq_name = self._sequence_name_for_column(seq["table"], seq["column"])
+            if seq_name is not None:
+                names.append(seq_name)
+        return names
+
     def _sequence_reset_sql(self, style, tables):
         """
-        DuckDB does not support ALTER SEQUENCE … RESTART, and DROP SEQUENCE
-        CASCADE also drops the referencing table.  We cannot safely reset a
-        sequence while the table still holds a DEFAULT nextval() reference.
-        Return an empty list; post-flush sequences will continue from their
-        current value rather than from 1.
+        Restart the sequences behind *tables*, which sql_flush() has just
+        emptied, at their declared START value.
+
+        Needs DuckDB 2.0's setval(): on 1.x a sequence cannot be rewound while
+        a table column still references it through DEFAULT nextval(), so
+        post-flush primary keys keep counting from the current value.
         """
-        return []
+        if not self.connection.supports_setval:
+            return []
+        return [
+            self._setval_sql(seq_name, self._sequence_start_sql(seq_name))
+            for seq_name in self._sequence_names_for_tables(tables)
+        ]
 
     def sequence_reset_by_name_sql(self, style, sequences):
+        """
+        Restart the named sequences at their declared START value.
+
+        Django calls this from TransactionTestCase.reset_sequences, guarded by
+        supports_sequence_reset — so only the setval() branch runs in practice.
+        The DROP + CREATE fallback is kept for a caller that ignores the flag;
+        it only works for a sequence no table column still references.
+        """
+        if self.connection.supports_setval:
+            return [
+                self._setval_sql(seq_name, self._sequence_start_sql(seq_name))
+                for seq_name in self._sequence_names_for_columns(sequences)
+            ]
         sql = []
         for seq in sequences:
             seq_name = "%s_%s_seq" % (seq["table"], seq["column"])
@@ -431,6 +515,23 @@ class DatabaseOperations(BaseDatabaseOperations):
                 seq_name = self._sequence_name_for_column(table, col) or (
                     "%s_%s_seq" % (table, col)
                 )
+                if self.connection.supports_setval:
+                    # DuckDB 2.0: hand the sequence the next free value
+                    # directly.  GREATEST() keeps an empty table (MAX is NULL)
+                    # and a table whose ids all sit below the sequence START
+                    # from rewinding it below its declared start.
+                    sql.append(
+                        self._setval_sql(
+                            seq_name,
+                            "GREATEST(COALESCE((SELECT MAX(%s) FROM %s), 0) + 1, %s)"
+                            % (
+                                self.quote_name(col),
+                                self.quote_name(table),
+                                self._sequence_start_sql(seq_name),
+                            ),
+                        )
+                    )
+                    continue
                 # Advance sequence from its current last_value (or start_value-1
                 # if never used) to COALESCE(MAX(pk), 0).  Each nextval() call
                 # increments by 1, so calling it (target - current) times is
