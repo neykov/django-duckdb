@@ -12,14 +12,16 @@ A Django database backend for [DuckDB](https://duckdb.org/) — an embedded anal
 
 ## Installation
 
+Not published to PyPI — install from the repository:
+
 ```bash
-pip install django-duckdb
+pip install git+https://github.com/neykov/django-duckdb
 ```
 
 Or with [uv](https://github.com/astral-sh/uv):
 
 ```bash
-uv add django-duckdb
+uv add git+https://github.com/neykov/django-duckdb
 ```
 
 ## Configuration
