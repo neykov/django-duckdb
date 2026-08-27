@@ -58,7 +58,6 @@ DATABASES = {
     }
 }
 
-DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True   # Supported: datetimes stored as UTC, timezone shifts via AT TIME ZONE
 ```
 
