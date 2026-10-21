@@ -389,6 +389,12 @@ def _is_transaction_aborted_error(exc):
 
 
 def _duckdb_exc_to_django(exc):
+    # DuckDB 2.0 raises integer division by zero as InvalidInputException (a
+    # ProgrammingError); PostgreSQL reports it as DataError, so match that.
+    if isinstance(exc, duckdb.InvalidInputException) and (
+        "division by zero" in str(exc).lower()
+    ):
+        return DataError(*exc.args).with_traceback(exc.__traceback__)
     for duckdb_type, django_type in _EXC_MAP.items():
         if isinstance(exc, duckdb_type):
             return django_type(*exc.args).with_traceback(exc.__traceback__)
@@ -401,7 +407,7 @@ class CursorWrapper:
     with Django's expectations:
     - Translates %s → ? in query strings.
     - Maps DuckDB exceptions to Django database exceptions.
-    - Fixes rowcount: DuckDB always returns -1 for cursor.rowcount, but
+    - Fixes rowcount: DuckDB 1.x always returns -1 for cursor.rowcount, but
       reports affected rows as a single (Count,) row after DML statements.
       We intercept that row and expose it via the rowcount property.
 
@@ -438,11 +444,19 @@ class CursorWrapper:
         Consume that row and store the count in ``self._rowcount``.
         For SELECT or INSERT/UPDATE … RETURNING the description will have
         real column names, so we leave those result sets untouched.
+
+        DuckDB 2.0 also reports the count through the native ``rowcount``,
+        which is preferred when set: after executemany() the 'Count' row only
+        covers the last parameter set, while ``rowcount`` is the total.
         """
         desc = self.cursor.description
         if desc and len(desc) == 1 and desc[0][0] == "Count":
+            native = self.cursor.rowcount
             row = self.cursor.fetchone()
-            self._rowcount = int(row[0]) if row else 0
+            if native >= 0:
+                self._rowcount = native
+            else:
+                self._rowcount = int(row[0]) if row else 0
         else:
             self._rowcount = -1
 
@@ -856,6 +870,17 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             self._apply_session_setting(
                 policy,
                 options.get(policy, "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"),
+            )
+
+        # DuckDB 2.0 raises on integer % (Django's Mod) by zero, where 1.x
+        # returned NULL.  The 2.0 behaviour (matching PostgreSQL) is kept;
+        # setting this to False restores NULL.  Skipped on 1.x like the policy
+        # above: there the setting does not exist and NULL is the only option.
+        if "error_on_division_by_zero" in options and self._has_setting(
+            "error_on_division_by_zero"
+        ):
+            self._apply_session_setting(
+                "error_on_division_by_zero", options["error_on_division_by_zero"]
             )
 
         # Load extensions before applying session settings (e.g. httpfs must be

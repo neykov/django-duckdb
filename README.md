@@ -8,7 +8,7 @@ A Django database backend for [DuckDB](https://duckdb.org/) — an embedded anal
 
 - Python 3.12+
 - Django 5.2+
-- duckdb 1.0+ — tested against 1.5.x and the 2.0 preview (see [DuckDB version support](#duckdb-version-support))
+- duckdb 1.0+ — tested against 1.5.x and 2.0.x (see [DuckDB version support](#duckdb-version-support))
 
 ## Installation
 
@@ -63,13 +63,12 @@ USE_TZ = True   # Supported: datetimes stored as UTC, timezone shifts via AT TIM
 
 ## DuckDB version support
 
-The backend runs on DuckDB 1.x and on the 2.0 preview builds. It detects what
-the engine can do rather than comparing version numbers — 2.0 previews still
-report themselves as `1.6.0-dev` — so moving between them needs no
-configuration. `connection.get_database_version()` returns the engine version
+The backend runs on DuckDB 1.x and 2.0. It detects what the engine can do
+rather than comparing version numbers — pre-release 2.0 builds reported
+themselves as `1.6.0-dev` — so moving between them needs no configuration. `connection.get_database_version()` returns the engine version
 as a `(major, minor, patch)` tuple.
 
-Two DuckDB 2.0 changes are visible in day-to-day use:
+Three DuckDB 2.0 changes are visible in day-to-day use:
 
 - **Sequences can be reset.** 2.0 adds `setval()`, so `manage.py flush`
   restarts primary keys and `manage.py sqlsequencereset`, `loaddata` and
@@ -84,10 +83,26 @@ Two DuckDB 2.0 changes are visible in day-to-day use:
   "OPTIONS": {"storage_compatibility_version": "v1.2.0"}
   ```
 
+- **Integer modulo by zero raises.** `F("a") % F("b")` and `Mod()` with a zero
+  divisor return `NULL` on 1.x but raise `DataError` on 2.0, as PostgreSQL
+  does. (`/` by zero is unchanged and still returns `inf`.) To get `NULL`
+  back:
+
+  ```python
+  "OPTIONS": {"error_on_division_by_zero": False}
+  ```
+
+  The option is ignored on 1.x, which has no such setting.
+
 On 2.0 the backend also sets `default_transaction_invalidation_policy` to
 `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE`, which keeps DuckDB 1.x's behaviour of
 leaving a transaction usable after a failed catalog probe — the migration code
-depends on it. Set the option yourself to take 2.0's stricter default instead.
+depends on it. Set the option to `ALL_ERRORS_INVALIDATE_TRANSACTION` yourself
+to take 2.0's stricter default instead.
+
+DuckDB 2.0's `httpfs` still honours `SET s3_access_key_id` and the other
+`s3_*` settings the backend applies, but no longer lists them in
+`duckdb_settings()`; read them back with `current_setting('s3_region')`.
 
 ## Running migrations
 
@@ -806,14 +821,9 @@ uv run python runtests.py --settings=tests.test_settings_sqlite basic
 uv run python runtests.py --settings=tests.test_settings_duckdb basic
 ```
 
-To run the suite against a DuckDB 2.0 preview build, install the pre-release
-and run the same commands:
+The lockfile pins DuckDB 2.0. To run the suite against 1.x instead, install
+it over the locked version and run the same commands:
 
 ```bash
-uv pip install --prerelease=allow duckdb   # or: pip install --pre duckdb
+uv pip install "duckdb~=1.5.0"
 ```
-
-Preview builds are nightlies of DuckDB's main branch, so they report themselves
-as `1.6.0-devN` and the extension repository has no matching build for them —
-anything that needs `httpfs` (the S3 tests) fails to auto-install its extension
-on a preview build.

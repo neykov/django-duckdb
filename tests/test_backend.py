@@ -112,6 +112,21 @@ class GetS3CredentialsTests(TestCase):
         )
 
 
+def _current_settings(wrapper, *names):
+    """
+    Return {name: value} for the given DuckDB settings on *wrapper*.
+
+    Read through current_setting() rather than duckdb_settings(): DuckDB 2.0's
+    httpfs still honours SET s3_access_key_id and friends but no longer lists
+    them in duckdb_settings().
+    """
+    return {
+        name: wrapper.connection.execute(
+            "SELECT current_setting(?)", [name]
+        ).fetchone()[0]
+        for name in names
+    }
+
 class S3CredentialsAppliedOnConnectTests(TestCase):
     """SET statements are emitted when a real connection initialises."""
 
@@ -125,12 +140,9 @@ class S3CredentialsAppliedOnConnectTests(TestCase):
         )
         try:
             wrapper.ensure_connection()
-            rows = wrapper.connection.execute(
-                "SELECT name, value FROM duckdb_settings() "
-                "WHERE name IN ('s3_access_key_id', 's3_secret_access_key', "
-                "'s3_region') ORDER BY name"
-            ).fetchall()
-            as_dict = dict(rows)
+            as_dict = _current_settings(
+                wrapper, "s3_access_key_id", "s3_secret_access_key", "s3_region"
+            )
             self.assertEqual(as_dict["s3_access_key_id"], "AKIASTATIC")
             self.assertEqual(as_dict["s3_secret_access_key"], "staticsecret")
             self.assertEqual(as_dict["s3_region"], "us-west-2")
@@ -156,12 +168,12 @@ class S3CredentialsAppliedOnConnectTests(TestCase):
         )
         try:
             wrapper.ensure_connection()
-            rows = wrapper.connection.execute(
-                "SELECT name, value FROM duckdb_settings() "
-                "WHERE name IN ('s3_access_key_id', 's3_secret_access_key', "
-                "'s3_session_token') ORDER BY name"
-            ).fetchall()
-            as_dict = dict(rows)
+            as_dict = _current_settings(
+                wrapper,
+                "s3_access_key_id",
+                "s3_secret_access_key",
+                "s3_session_token",
+            )
             self.assertEqual(as_dict["s3_access_key_id"], "OVERRIDEKEY")
             self.assertEqual(as_dict["s3_secret_access_key"], "overridesecret")
             self.assertEqual(as_dict["s3_session_token"], "overridetoken")
@@ -185,14 +197,10 @@ class S3CredentialsAppliedOnConnectTests(TestCase):
         wrapper = _make_wrapper(wrapper_cls=RotatingBackend)
         try:
             wrapper.ensure_connection()
-            first = wrapper.connection.execute(
-                "SELECT value FROM duckdb_settings() WHERE name = 's3_access_key_id'"
-            ).fetchone()[0]
+            first = _current_settings(wrapper, "s3_access_key_id")["s3_access_key_id"]
             wrapper.close()
             wrapper.ensure_connection()
-            second = wrapper.connection.execute(
-                "SELECT value FROM duckdb_settings() WHERE name = 's3_access_key_id'"
-            ).fetchone()[0]
+            second = _current_settings(wrapper, "s3_access_key_id")["s3_access_key_id"]
         finally:
             wrapper.close()
 
@@ -406,3 +414,59 @@ class SequenceResetTests(TestCase):
             )
         finally:
             wrapper.close()
+
+
+class RowcountTests(TestCase):
+    """cursor.rowcount reports the rows a DML statement touched."""
+
+    def setUp(self):
+        self.wrapper = _make_wrapper()
+        self.wrapper.ensure_connection()
+        self.cursor = self.wrapper.cursor()
+        self.cursor.execute("CREATE TABLE tbl (v INTEGER)")
+
+    def tearDown(self):
+        self.wrapper.close()
+
+    def test_execute(self):
+        self.cursor.execute("INSERT INTO tbl VALUES (%s), (%s), (%s)", [1, 2, 3])
+        self.assertEqual(self.cursor.rowcount, 3)
+        self.cursor.execute("UPDATE tbl SET v = v + 1 WHERE v > %s", [1])
+        self.assertEqual(self.cursor.rowcount, 2)
+        self.cursor.execute("DELETE FROM tbl")
+        self.assertEqual(self.cursor.rowcount, 3)
+
+    def test_executemany_counts_every_parameter_set(self):
+        self.cursor.executemany("INSERT INTO tbl VALUES (%s)", [[1], [2], [3]])
+        if self.wrapper.connection.rowcount < 0:
+            self.skipTest("DuckDB < 2.0 only reports the last parameter set")
+        self.assertEqual(self.cursor.rowcount, 3)
+
+
+class DivisionByZeroTests(TestCase):
+    """Integer % by zero: NULL on DuckDB 1.x, DataError on 2.0 unless opted out."""
+
+    def _modulo_by_zero(self, options=None):
+        wrapper = _make_wrapper(options)
+        try:
+            wrapper.ensure_connection()
+            supported = wrapper._has_setting("error_on_division_by_zero")
+            with wrapper.cursor() as cursor:
+                cursor.execute("SELECT 5 % %s", [0])
+                return supported, cursor.fetchone()[0]
+        finally:
+            wrapper.close()
+
+    def test_raises_data_error_on_2_0(self):
+        from django.db import DataError
+
+        try:
+            supported, value = self._modulo_by_zero()
+        except DataError:
+            return
+        self.assertFalse(supported, "DuckDB 2.0 should raise on % by zero")
+        self.assertIsNone(value)
+
+    def test_option_restores_null(self):
+        _, value = self._modulo_by_zero({"error_on_division_by_zero": False})
+        self.assertIsNone(value)
