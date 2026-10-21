@@ -8,6 +8,7 @@ BEGIN / COMMIT / ROLLBACK calls.
 """
 
 import re
+import warnings
 
 import duckdb
 from django.core.exceptions import ImproperlyConfigured
@@ -20,6 +21,7 @@ from .client import DatabaseClient
 from .creation import DatabaseCreation
 from .features import DatabaseFeatures
 from .introspection import DatabaseIntrospection
+from .literals import inline_params  # TODO(#323): remove with literals.py
 from .operations import DatabaseOperations
 from .schema import DatabaseSchemaEditor
 
@@ -467,7 +469,11 @@ class CursorWrapper:
         # Only convert %s → ? when params are provided.  Paramless queries may
         # contain literal '%s' in SQL string values (e.g. "SELECT '%s'") which
         # must not be treated as placeholders.
-        if params is not None:
+        if params is not None and self._inline_parameters:
+            # TODO(#323): testing-only workaround; see literals.py.
+            query = inline_params(query, params)
+            params = None
+        elif params is not None:
             query = _convert_query(query)
             params = list(params)
         # Track last executed SQL/params so last_executed_query() can reflect
@@ -518,12 +524,24 @@ class CursorWrapper:
         # DuckDB's executemany requires a non-empty params list.
         if not params_list:
             return
+        if self._inline_parameters:
+            # TODO(#323): testing-only workaround; see literals.py.
+            total = 0
+            for params in params_list:
+                self.execute(query, params)
+                total += max(self._rowcount, 0)
+            self._rowcount = total
+            return
         query = _convert_query(query)
         try:
             self.cursor.executemany(query, [list(p) for p in params_list])
             self._consume_dml_count()
         except duckdb.DatabaseError as e:
             raise _duckdb_exc_to_django(e) from e
+
+    @property
+    def _inline_parameters(self):
+        return self.db_wrapper is not None and self.db_wrapper.inline_parameters
 
     def fetchone(self):
         return self.cursor.fetchone()
@@ -575,6 +593,26 @@ class CursorWrapper:
     def lastrowid(self):
         # DuckDB does not expose lastrowid; Django uses RETURNING instead.
         return None
+
+
+_inlining_warned = False
+
+
+def _warn_parameter_inlining():
+    """Warn, once per process, that parameter inlining is on."""
+    # TODO(#323): remove with literals.py.
+    global _inlining_warned
+    if _inlining_warned:
+        return
+    _inlining_warned = True
+    warnings.warn(
+        "django-duckdb is inlining query parameters into SQL text "
+        "(OPTIONS['inline_parameters_for_testing']). This is for testing "
+        "only and will be removed once DuckDB fixes "
+        "https://github.com/duckdb/duckdb-quack/issues/323.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def _varchar_column(data):
@@ -767,6 +805,69 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             )
             return cursor.fetchone() is not None
 
+    @property
+    def is_quack(self):
+        """True when NAME is a Quack server URI (client/server mode)."""
+        return str(self.settings_dict.get("NAME") or "").startswith("quack:")
+
+    # TODO(#323): remove inline_parameters, _binding_works() and
+    # _parameter_inlining() together with literals.py once DuckDB ships the
+    # fix for https://github.com/duckdb/duckdb-quack/issues/323.
+    inline_parameters = False
+
+    def _binding_works(self):
+        """False when the engine drops bound parameters (Quack, #323)."""
+        try:
+            row = self.connection.execute("SELECT ?::INTEGER", [1]).fetchone()
+            return row == (1,)
+        except duckdb.InvalidInputException as e:
+            if "values were not provided" in str(e).lower():
+                return False
+            raise
+
+    def _parameter_inlining(self, options):
+        """
+        Decide whether this connection inlines parameters into the SQL text.
+
+        Inlining is a TESTING-ONLY stopgap for Quack's missing parameter
+        binding (#323), enabled by OPTIONS["inline_parameters_for_testing"].
+        Without the option, a Quack server that cannot bind parameters is a
+        configuration error rather than something to paper over.
+        """
+        requested = bool(options.get("inline_parameters_for_testing", False))
+        if requested and self.duckdb_version < (2, 0, 0):
+            # 1.x's parser stops at a NUL byte in the SQL text, and its client
+            # binds Decimals with a positive exponent wrongly, so inlined
+            # values would not match bound ones.  Quack needs 2.0 anyway.
+            raise ImproperlyConfigured(
+                "OPTIONS['inline_parameters_for_testing'] requires DuckDB 2.0+."
+            )
+        if self.is_quack and not self._binding_works():
+            if not requested:
+                raise ImproperlyConfigured(
+                    "The DuckDB Quack server at %r cannot bind query parameters "
+                    "yet (https://github.com/duckdb/duckdb-quack/issues/323), so "
+                    "the Django backend cannot run against it. "
+                    "OPTIONS['inline_parameters_for_testing'] = True works around "
+                    "this for testing only; it is not safe for production and "
+                    "will be removed once DuckDB ships the fix."
+                    % self.settings_dict["NAME"]
+                )
+            _warn_parameter_inlining()
+            return True
+        if requested and self.is_quack:
+            warnings.warn(
+                "OPTIONS['inline_parameters_for_testing'] is obsolete: this "
+                "Quack server binds parameters (duckdb-quack#323 is fixed). "
+                "Remove the option.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return False
+        if requested:
+            _warn_parameter_inlining()
+        return requested
+
     def _has_setting(self, name):
         """True when *name* is a known DuckDB setting on this build."""
         rows = self.connection.execute(
@@ -852,6 +953,8 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         self.connection.execute("SET TimeZone = 'UTC'")
 
         options = self.settings_dict.get("OPTIONS", {})
+
+        self.inline_parameters = self._parameter_inlining(options)
 
         # DuckDB 2.0 invalidates the whole transaction on *any* statement
         # error.  DuckDB 1.x only did so for errors raised while touching data

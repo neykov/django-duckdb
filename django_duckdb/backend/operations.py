@@ -578,6 +578,10 @@ class DatabaseOperations(BaseDatabaseOperations):
         # that execute_wrapper comment / annotation wrappers show up in logs.
         actual_sql = getattr(cursor, "_last_sql", None)
         actual_params = getattr(cursor, "_last_params", None)
+        if actual_sql is not None and actual_params is None:
+            # Executed without params — including inlined ones — so the SQL
+            # is complete as-is, and any '?' in it is literal text.
+            return actual_sql
         if actual_sql is not None:
             # actual_sql has ? placeholders (DuckDB style); convert back to
             # %s style for the re.sub substitution below.
