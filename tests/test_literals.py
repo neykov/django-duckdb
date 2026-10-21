@@ -255,6 +255,8 @@ class _ForcedQuack(DatabaseWrapper):
     """A wrapper that reports Quack mode and a chosen binding capability."""
 
     binding_works = True
+    # Read from the server in Quack mode; there is no server here.
+    duckdb_version = (2, 0, 0)
 
     @property
     def is_quack(self):

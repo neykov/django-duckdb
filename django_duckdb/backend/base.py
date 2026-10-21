@@ -506,7 +506,10 @@ class CursorWrapper:
                 )
                 if not in_atomic:
                     try:
-                        self.cursor.rollback()
+                        if self.db_wrapper is not None:
+                            self.db_wrapper._transaction_control("rollback")
+                        else:
+                            self.cursor.rollback()
                     except Exception:
                         pass
                     try:
@@ -613,6 +616,48 @@ def _warn_parameter_inlining():
         RuntimeWarning,
         stacklevel=3,
     )
+
+
+def _sql_string(value):
+    """*value* as a single-quoted SQL string literal."""
+    return "'%s'" % str(value).replace("'", "''")
+
+
+# Catalog name the Quack server is ATTACHed under on each client.
+_QUACK_CATALOG = "quack_remote"
+
+
+def _connect_to_quack_server(connection, quack):
+    """
+    ATTACH the Quack server on local *connection* and CONNECT to it, so every
+    later statement — DDL, DML, catalog functions, SET — runs on the server.
+
+    CONNECT rather than ATTACH + USE: an attached Quack catalog caches the
+    server's schema client-side and misses DDL made by other clients.
+    """
+    # The client converts results into Python objects with its *own*
+    # TimeZone — a TIMESTAMPTZ comes back in it — so UTC must be set locally
+    # as well as on the server (init_connection_state() sets the latter).
+    connection.execute("SET TimeZone = 'UTC'")
+    attach_options = []
+    for name, value in quack["attach"].items():
+        if isinstance(value, bool):
+            attach_options.append("%s %s" % (name, "true" if value else "false"))
+        else:
+            attach_options.append("%s %s" % (name, _sql_string(value)))
+    connection.execute(
+        "ATTACH %s AS %s%s"
+        % (
+            _sql_string(quack["uri"]),
+            _QUACK_CATALOG,
+            " (%s)" % ", ".join(attach_options) if attach_options else "",
+        )
+    )
+    connection.execute("CONNECT %s" % _QUACK_CATALOG)
+    if quack["database"]:
+        connection.execute(
+            'USE "%s"' % str(quack["database"]).replace('"', '""')
+        )
 
 
 def _varchar_column(data):
@@ -767,6 +812,30 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         "s3_session_token",
     ])
 
+    # OPTIONS that would reconfigure a Quack *server* for every client (or,
+    # for the connect-time ones, mean nothing on the local client), so Quack
+    # mode refuses them; they belong in the server's own configuration.
+    # Measured on DuckDB 2.0.0 by SETting each from one client and reading it
+    # from another — duckdb_settings().scope reports GLOBAL for session-scoped
+    # settings such as TimeZone too, so it cannot tell them apart.
+    _QUACK_SERVER_OPTIONS = frozenset([
+        "memory_limit",
+        "threads",
+        "temp_directory",
+        "preserve_insertion_order",
+        "default_transaction_invalidation_policy",
+        "storage_compatibility_version",
+        "read_only",
+    ])
+
+    # Quack connection OPTIONS and the ATTACH option each one maps to.
+    _QUACK_ATTACH_OPTIONS = {
+        "quack_token": "TOKEN",
+        "quack_disable_ssl": "DISABLE_SSL",
+        "quack_ssl_fingerprint": "SSL_FINGERPRINT",
+        "quack_client_id": "CLIENT_ID",
+    }
+
     # ------------------------------------------------------------------ #
     # Version and capability detection                                     #
     # ------------------------------------------------------------------ #
@@ -779,11 +848,18 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """
         The engine version as a (major, minor, patch) tuple.
 
-        DuckDB is embedded, so the engine is the ``duckdb`` package itself and
-        no query is needed in the normal case.  Builds whose ``__version__``
-        does not parse fall back to asking the engine.
+        Embedded, the engine is the ``duckdb`` package itself and no query is
+        needed in the normal case.  Builds whose ``__version__`` does not parse
+        fall back to asking the engine — as does Quack mode, where the engine
+        is the server's and may differ from the local package.
         """
-        version = _parse_version(getattr(duckdb, "__version__", ""))
+        if self.is_quack and self.connection is not None:
+            return _parse_version(
+                self.connection.execute("SELECT version()").fetchone()[0]
+            ) or (0, 0, 0)
+        version = None if self.is_quack else _parse_version(
+            getattr(duckdb, "__version__", "")
+        )
         if version is None:
             with self.temporary_connection() as cursor:
                 cursor.execute("SELECT version()")
@@ -817,13 +893,21 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     def _binding_works(self):
         """False when the engine drops bound parameters (Quack, #323)."""
+        # Probed once per connection: over Quack the failing probe aborts an
+        # open transaction, and init_connection_state() can be re-run on a
+        # live connection (Django's own suite does so inside a test).
+        if getattr(self, "_binding_probed_on", None) is self.connection:
+            return self._binding_probe_result
         try:
             row = self.connection.execute("SELECT ?::INTEGER", [1]).fetchone()
-            return row == (1,)
+            result = row == (1,)
         except duckdb.InvalidInputException as e:
-            if "values were not provided" in str(e).lower():
-                return False
-            raise
+            if "values were not provided" not in str(e).lower():
+                raise
+            result = False
+        self._binding_probed_on = self.connection
+        self._binding_probe_result = result
+        return result
 
     def _parameter_inlining(self, options):
         """
@@ -868,10 +952,29 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             _warn_parameter_inlining()
         return requested
 
+    def _check_quack_server_policy(self, policy):
+        """Raise unless the Quack server keeps syntactic errors non-fatal."""
+        if not self._has_setting(policy):
+            return
+        value = self.connection.execute(
+            "SELECT current_setting(%s)" % _sql_string(policy)
+        ).fetchone()[0]
+        if value != "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE":
+            raise ImproperlyConfigured(
+                "The DuckDB Quack server at %r runs with %s = %r. The Django "
+                "backend needs 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE' (migrations "
+                "probe the catalog inside transactions). Run "
+                "SET default_transaction_invalidation_policy = "
+                "'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE' on the server before "
+                "quack_serve()." % (self.settings_dict["NAME"], policy, value)
+            )
+
     def _has_setting(self, name):
         """True when *name* is a known DuckDB setting on this build."""
+        # Inlined rather than bound: Quack cannot bind parameters yet (#323),
+        # and *name* is always one of the backend's own setting names.
         rows = self.connection.execute(
-            "SELECT 1 FROM duckdb_settings() WHERE name = ?", [name]
+            "SELECT 1 FROM duckdb_settings() WHERE name = %s" % _sql_string(name)
         ).fetchall()
         return bool(rows)
 
@@ -889,6 +992,9 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             )
         options = settings.get("OPTIONS", {})
 
+        if self.is_quack:
+            return self._quack_connection_params(options)
+
         kwargs = {"database": database}
 
         # read_only is a direct duckdb.connect() kwarg.
@@ -902,9 +1008,46 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
         return kwargs
 
+    def _quack_connection_params(self, options):
+        """
+        Connection parameters for Quack mode: a local in-memory DuckDB that
+        ATTACHes the server and routes every statement to it with CONNECT.
+        """
+        server_side = sorted(self._QUACK_SERVER_OPTIONS.intersection(options))
+        if server_side:
+            raise ImproperlyConfigured(
+                "OPTIONS %s cannot be set from a Quack client: they configure "
+                "the DuckDB server for every client. Set them on the server."
+                % ", ".join(server_side)
+            )
+        config = {k: options[k] for k in self._CONFIG_OPTIONS if k in options}
+        quack = {
+            "uri": self.settings_dict["NAME"],
+            "attach": {
+                attach_option: options[key]
+                for key, attach_option in self._QUACK_ATTACH_OPTIONS.items()
+                if options.get(key) is not None
+            },
+            "database": options.get("quack_database"),
+        }
+        kwargs = {"database": ":memory:", "quack": quack}
+        if config:
+            kwargs["config"] = config
+        return kwargs
+
     @async_unsafe
     def get_new_connection(self, conn_params):
-        return duckdb.connect(**conn_params)
+        conn_params = dict(conn_params)
+        quack = conn_params.pop("quack", None)
+        connection = duckdb.connect(**conn_params)
+        if quack is None:
+            return connection
+        try:
+            _connect_to_quack_server(connection, quack)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
 
     def get_s3_credentials(self):
         """
@@ -969,7 +1112,11 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # DuckDB 2.0+: a project that configures it must still be able to run
         # against 1.x, where there is nothing to configure.
         policy = "default_transaction_invalidation_policy"
-        if self._has_setting(policy):
+        if self.is_quack:
+            # Server-global on Quack: setting it here would change every
+            # client of the server, so require the server to be configured.
+            self._check_quack_server_policy(policy)
+        elif self._has_setting(policy):
             self._apply_session_setting(
                 policy,
                 options.get(policy, "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"),
@@ -1041,10 +1188,32 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # commit() / rollback(), so autocommit=True needs no action.
         if not autocommit:
             with self.wrap_database_errors:
-                self.connection.begin()
+                self._transaction_control("begin")
 
     def _start_transaction_under_autocommit(self):
-        self.connection.begin()
+        self._transaction_control("begin")
+
+    def _commit(self):
+        if self.connection is not None:
+            with self.wrap_database_errors:
+                return self._transaction_control("commit")
+
+    def _transaction_control(self, action):
+        """
+        Begin, commit or roll back the transaction (*action* names which).
+
+        In Quack mode this must be SQL: the client API's begin(), commit() and
+        rollback() act on the local client's own transaction, which CONNECT
+        does not route to the server — the server-side transaction would stay
+        open, its writes invisible to every other client.
+        """
+        if self.is_quack:
+            self.connection.execute(
+                {"begin": "BEGIN TRANSACTION", "commit": "COMMIT",
+                 "rollback": "ROLLBACK"}[action]
+            )
+        else:
+            getattr(self.connection, action)()
 
     def _rollback(self):
         # DuckDB auto-rolls-back a transaction when a statement errors.
@@ -1052,7 +1221,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # "cannot rollback - no transaction is active".  Silently ignore
         # that case; the connection is already in a clean state.
         try:
-            self.connection.rollback()
+            self._transaction_control("rollback")
         except duckdb.TransactionException:
             pass
 
@@ -1070,7 +1239,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         if self.needs_rollback:
             try:
                 if self.connection:
-                    self.connection.rollback()
+                    self._transaction_control("rollback")
             except Exception:
                 pass
             self.needs_rollback = False
@@ -1101,4 +1270,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             return False
 
     def is_in_memory_db(self):
+        # A Quack server's databases outlive any one client connection.
+        if self.is_quack:
+            return False
         return self.creation.is_in_memory_db(self.settings_dict["NAME"])
