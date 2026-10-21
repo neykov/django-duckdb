@@ -104,6 +104,84 @@ DuckDB 2.0's `httpfs` still honours `SET s3_access_key_id` and the other
 `s3_*` settings the backend applies, but no longer lists them in
 `duckdb_settings()`; read them back with `current_setting('s3_region')`.
 
+## Client/server mode (Quack, experimental)
+
+> **Testing only for now.** DuckDB's Quack protocol cannot forward bound query
+> parameters yet ([duckdb-quack#323](https://github.com/duckdb/duckdb-quack/issues/323)),
+> and Django binds parameters on nearly every query. Until that is fixed this
+> mode only runs with `OPTIONS["inline_parameters_for_testing"] = True`, which
+> renders parameters into the SQL text. That option is a temporary workaround
+> for trying the mode out and running tests — **do not use it in production** —
+> and it will be removed once a DuckDB release ships the fix. Without it, the
+> backend refuses to connect to a server that cannot bind parameters.
+
+Embedded, only one process can write to a `.duckdb` file. DuckDB 2.0's Quack
+protocol lets one server process own the file while every Django process —
+web workers, task workers, `manage.py shell` — connects to it. Set `NAME` to
+the server's URI:
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_duckdb.backend",
+        "NAME": "quack:localhost:9494",
+        "OPTIONS": {
+            "quack_token": "a-long-random-token",
+            # TODO(#323): testing only; see the note above.
+            "inline_parameters_for_testing": True,
+        },
+        # Opening a client connection takes ~90 ms; keep connections around.
+        "CONN_MAX_AGE": 600,
+        "CONN_HEALTH_CHECKS": True,
+    },
+}
+```
+
+Other Quack options: `quack_database` (a database on the server to `USE`
+instead of its default), `quack_disable_ssl`, `quack_ssl_fingerprint` and
+`quack_client_id`, which map to the `ATTACH` options of the same name.
+
+### Running the server
+
+You run the server yourself — any DuckDB 2.0 process that calls
+`quack_serve()` and stays alive, for example the DuckDB CLI on the database
+file:
+
+```sql
+-- Required: the backend refuses servers left at 2.0's default policy.
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';
+CALL quack_serve('quack:localhost:9494', token = 'a-long-random-token');
+```
+
+The server listens on localhost only and speaks plain HTTP. To serve other
+hosts, pass `allow_other_hostname = true` and put it behind a TLS-terminating
+reverse proxy.
+
+### What runs where
+
+Every statement is routed to the server with `CONNECT`, so:
+
+- **Files are resolved on the server host.** Paths given to
+  `from_parquet()`, `from_csv()`, `from_json()` and `to_parquet()`, extensions in
+  `OPTIONS["extensions"]`, and S3 credentials all act on the server.
+  `s3_*` settings stay per client connection.
+- **Server-wide settings belong on the server.** `memory_limit`, `threads`,
+  `temp_directory`, `preserve_insertion_order` and
+  `default_transaction_invalidation_policy` apply to every client of a Quack
+  server, so the backend raises `ImproperlyConfigured` if they appear in
+  `OPTIONS`. So do `storage_compatibility_version` and `read_only`, which
+  configure the server's file.
+- **Transactions are the server's.** Clients get the same isolation and
+  write-conflict errors as two connections to one embedded database.
+
+### Tests
+
+The test database is created on the server: `ATTACH ':memory:' AS
+test_<alias>` by default, or the server-side path in `TEST["NAME"]`. Django's
+`--parallel` runner, which clones test databases, is not supported.
+`runtests.py --quack` starts a throwaway server for Django's own suite (see
+[Running Django's test suite](#running-djangos-test-suite)).
+
 ## Running migrations
 
 ```bash
@@ -711,6 +789,8 @@ DuckDB formats whole-number floats with a trailing decimal point: `4.0` → `'4.
 
 DuckDB allows only one writer connection per file at a time. `test_db_allows_multiple_connections = False`. Configuring two `DATABASES` entries pointing to the same `.duckdb` file will cause the second connection to block or fail.
 
+DuckDB 2.0's Quack protocol lifts this by putting one server in front of the file — see [Client/server mode](#clientserver-mode-quack-experimental), which is for testing only until Quack can bind parameters.
+
 ---
 
 ### `BEGIN` does not appear in the query log
@@ -819,6 +899,15 @@ uv run python runtests.py --settings=tests.test_settings_duckdb \
 # Compare against SQLite baseline
 uv run python runtests.py --settings=tests.test_settings_sqlite basic
 uv run python runtests.py --settings=tests.test_settings_duckdb basic
+```
+
+`--quack` runs the suite in [client/server mode](#clientserver-mode-quack-experimental)
+instead: it starts a Quack server in a child process, points
+`tests.test_settings_quack` at it and stops it afterwards. Quack needs DuckDB
+2.0.
+
+```bash
+uv run python runtests.py --quack basic
 ```
 
 The lockfile pins DuckDB 2.0. To run the suite against 1.x instead, install

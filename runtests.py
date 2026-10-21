@@ -15,6 +15,9 @@ Usage:
     # Verbose
     uv run python runtests.py --settings=tests.test_settings_sqlite basic --verbosity 2
 
+    # Against a Quack server (DuckDB 2.0+), started and stopped around the run
+    uv run python runtests.py --quack basic
+
 Django source is cloned into ./django-src/ on first run (matching the
 installed Django version). Set DJANGO_SOURCE env var to use an existing
 checkout instead.
@@ -57,10 +60,14 @@ def main():
 
     # Extract --settings from args if provided, otherwise require it
     settings = None
+    quack = False
     remaining = []
     i = 0
     while i < len(args):
-        if args[i] == "--settings" and i + 1 < len(args):
+        if args[i] == "--quack":
+            quack = True
+            i += 1
+        elif args[i] == "--settings" and i + 1 < len(args):
             settings = args[i + 1]
             i += 2
         elif args[i].startswith("--settings="):
@@ -69,6 +76,9 @@ def main():
         else:
             remaining.append(args[i])
             i += 1
+
+    if quack and not settings:
+        settings = "tests.test_settings_quack"
 
     if not settings:
         print(
@@ -98,8 +108,21 @@ def main():
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(ROOT) + (":" + existing if existing else "")
 
+    server = None
+    if quack:
+        from tests.quack_support import QuackServer
+
+        server = QuackServer()
+        env["DJANGO_DUCKDB_QUACK_URI"] = server.uri
+        env["DJANGO_DUCKDB_QUACK_TOKEN"] = server.token
+        print("Quack server:", server.uri)
+
     print("Running:", " ".join(cmd))
-    result = subprocess.run(cmd, cwd=str(django_src), env=env)
+    try:
+        result = subprocess.run(cmd, cwd=str(django_src), env=env)
+    finally:
+        if server is not None:
+            server.stop()
     sys.exit(result.returncode)
 
 
