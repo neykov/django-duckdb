@@ -470,3 +470,59 @@ class DivisionByZeroTests(TestCase):
     def test_option_restores_null(self):
         _, value = self._modulo_by_zero({"error_on_division_by_zero": False})
         self.assertIsNone(value)
+
+
+class AttachedDatabaseIsolationTests(TestCase):
+    """
+    Catalog lookups only see the current database.
+
+    duckdb_*() and information_schema list every attached database, each with
+    its own 'main' schema — a server-side Quack test database, or anything a
+    project ATTACHes itself.  A same-named table elsewhere must not leak in.
+    """
+
+    def setUp(self):
+        self.wrapper = _make_wrapper()
+        self.wrapper.ensure_connection()
+        for sql in [
+            "CREATE SEQUENCE tbl_id_seq START 1",
+            "CREATE TABLE tbl (id BIGINT DEFAULT nextval('tbl_id_seq') PRIMARY KEY, "
+            "v INTEGER)",
+            "ATTACH ':memory:' AS other",
+            "CREATE SEQUENCE other.main.tbl_id_seq START 500",
+            "CREATE SEQUENCE other.main.tbl_w_seq START 1",
+            "CREATE TABLE other.main.tbl (id BIGINT, v INTEGER, "
+            "w BIGINT DEFAULT nextval('other.main.tbl_w_seq'), UNIQUE (w))",
+            "CREATE INDEX other_tbl_v ON other.main.tbl (v)",
+            "CREATE TABLE other.main.only_other (x INTEGER)",
+        ]:
+            self.wrapper.connection.execute(sql)
+
+    def tearDown(self):
+        self.wrapper.close()
+
+    def test_introspection(self):
+        introspection = self.wrapper.introspection
+        with self.wrapper.cursor() as cursor:
+            self.assertEqual(
+                [t.name for t in introspection.get_table_list(cursor)], ["tbl"]
+            )
+            self.assertEqual(
+                [c.name for c in introspection.get_table_description(cursor, "tbl")],
+                ["id", "v"],
+            )
+            self.assertEqual(
+                introspection.get_primary_key_columns(cursor, "tbl"), ["id"]
+            )
+            constraints = introspection.get_constraints(cursor, "tbl")
+        self.assertEqual(
+            sorted(c["columns"] for c in constraints.values()), [["id"]]
+        )
+
+    def test_sequences(self):
+        ops = self.wrapper.ops
+        self.assertEqual(ops._sequence_names_for_tables(["tbl"]), ["tbl_id_seq"])
+        start = self.wrapper.connection.execute(
+            "SELECT " + ops._sequence_start_sql("tbl_id_seq")
+        ).fetchone()[0]
+        self.assertEqual(start, 1)

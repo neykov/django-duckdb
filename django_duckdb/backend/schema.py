@@ -200,7 +200,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             try:
                 cursor.execute(
                     "SELECT index_name, sql FROM duckdb_indexes() "
-                    "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
+                    "WHERE table_name = ? AND database_name = current_database() "
+                    "AND schema_name = 'main' AND is_primary = false",
                     [strip_quotes(table_name)],
                 )
                 for _idx_name, idx_sql in cursor.fetchall():
@@ -444,7 +445,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             with self.connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = 'main' AND table_name = ?",
+                    "WHERE table_catalog = current_database() "
+                    "AND table_schema = 'main' AND table_name = ?",
                     [strip_quotes(old_table)],
                 )
                 old_table_cols = {row[0] for row in cursor.fetchall()}
@@ -617,7 +619,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             with self.connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT COUNT(*) FROM duckdb_indexes() "
-                    "WHERE table_name = ? AND schema_name = 'main' AND is_primary = false",
+                    "WHERE table_name = ? AND database_name = current_database() "
+                    "AND schema_name = 'main' AND is_primary = false",
                     [strip_quotes(table_name)],
                 )
                 row = cursor.fetchone()

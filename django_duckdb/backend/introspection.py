@@ -69,7 +69,7 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
         try:
             cursor.execute(
                 "SELECT table_name, comment FROM duckdb_tables() "
-                "WHERE schema_name = 'main'"
+                "WHERE database_name = current_database() AND schema_name = 'main'"
             )
             table_comments = {row[0]: row[1] for row in cursor.fetchall()}
         except Exception:
@@ -77,7 +77,7 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
         cursor.execute(
             "SELECT table_name, table_type "
             "FROM information_schema.tables "
-            "WHERE table_schema = 'main' "
+            "WHERE table_catalog = current_database() AND table_schema = 'main' "
             "ORDER BY table_name"
         )
         return [
@@ -98,7 +98,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             "SELECT column_name, data_type, is_nullable, column_default, "
             "       character_maximum_length, numeric_precision, numeric_scale "
             "FROM information_schema.columns "
-            "WHERE table_schema = 'main' AND table_name = ? "
+            "WHERE table_catalog = current_database() "
+            "AND table_schema = 'main' AND table_name = ? "
             "ORDER BY ordinal_position",
             [table_name],
         )
@@ -108,7 +109,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             # Raise DatabaseError so callers (e.g. tests) get a clear signal.
             cursor.execute(
                 "SELECT COUNT(*) FROM information_schema.tables "
-                "WHERE table_schema = 'main' AND table_name = ?",
+                "WHERE table_catalog = current_database() "
+                "AND table_schema = 'main' AND table_name = ?",
                 [table_name],
             )
             if cursor.fetchone()[0] == 0:
@@ -120,7 +122,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
         try:
             cursor.execute(
                 "SELECT column_name, comment FROM duckdb_columns() "
-                "WHERE schema_name = 'main' AND table_name = ?",
+                "WHERE database_name = current_database() "
+                "AND schema_name = 'main' AND table_name = ?",
                 [table_name],
             )
             col_comments = {row[0]: row[1] for row in cursor.fetchall()}
@@ -156,7 +159,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             "FROM information_schema.referential_constraints rc "
             "JOIN information_schema.key_column_usage kcu "
             "  ON rc.constraint_name = kcu.constraint_name "
-            "  AND kcu.table_schema = 'main' "
+            "  AND kcu.table_catalog = current_database() "
+            "AND kcu.table_schema = 'main' "
             "JOIN information_schema.constraint_column_usage ccu "
             "  ON rc.unique_constraint_name = ccu.constraint_name "
             "WHERE kcu.table_name = ?",
@@ -174,9 +178,10 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             "FROM information_schema.table_constraints tc "
             "JOIN information_schema.key_column_usage kcu "
             "  ON tc.constraint_name = kcu.constraint_name "
-            "  AND kcu.table_schema = 'main' "
+            "  AND kcu.table_catalog = current_database() "
+            "AND kcu.table_schema = 'main' "
             "WHERE tc.constraint_type = 'PRIMARY KEY' "
-            "  AND tc.table_schema = 'main' "
+            "  AND tc.table_catalog = current_database() AND tc.table_schema = 'main' "
             "  AND tc.table_name = ? "
             "ORDER BY kcu.ordinal_position",
             [table_name],
@@ -199,7 +204,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                 "       constraint_column_names, referenced_table, "
                 "       referenced_column_names "
                 "FROM duckdb_constraints() "
-                "WHERE schema_name = 'main' AND table_name = ?",
+                "WHERE database_name = current_database() "
+                "AND schema_name = 'main' AND table_name = ?",
                 [table_name],
             )
             for (
@@ -239,8 +245,10 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
                 "FROM information_schema.table_constraints tc "
                 "LEFT JOIN information_schema.key_column_usage kcu "
                 "  ON tc.constraint_name = kcu.constraint_name "
-                "  AND kcu.table_schema = 'main' "
-                "WHERE tc.table_schema = 'main' AND tc.table_name = ? "
+                "  AND kcu.table_catalog = current_database() "
+                "AND kcu.table_schema = 'main' "
+                "WHERE tc.table_catalog = current_database() "
+                "AND tc.table_schema = 'main' AND tc.table_name = ? "
                 "ORDER BY tc.constraint_name, kcu.ordinal_position",
                 [table_name],
             )
@@ -267,7 +275,8 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             cursor.execute(
                 "SELECT index_name, is_unique, is_primary, expressions "
                 "FROM duckdb_indexes() "
-                "WHERE table_name = ? AND schema_name = 'main'",
+                "WHERE table_name = ? AND database_name = current_database() "
+                "AND schema_name = 'main'",
                 [table_name],
             )
             for idx_name, is_unique, is_primary, expressions in cursor.fetchall():

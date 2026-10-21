@@ -366,7 +366,8 @@ class DatabaseOperations(BaseDatabaseOperations):
         """SQL expression yielding the declared START value of *seq_name*."""
         return (
             "(SELECT start_value FROM duckdb_sequences() "
-            "WHERE sequence_name = '%s')" % seq_name.replace("'", "''")
+            "WHERE database_name = current_database() "
+            "AND sequence_name = '%s')" % seq_name.replace("'", "''")
         )
 
     def _setval_sql(self, seq_name, value_sql):
@@ -398,7 +399,8 @@ class DatabaseOperations(BaseDatabaseOperations):
         with self.connection.cursor() as cursor:
             cursor.execute(
                 "SELECT column_default FROM information_schema.columns "
-                "WHERE table_schema = 'main' AND column_default IS NOT NULL "
+                "WHERE table_catalog = current_database() "
+                "AND table_schema = 'main' AND column_default IS NOT NULL "
                 "AND table_name IN (%s)" % placeholders,
                 tables,
             )
@@ -481,7 +483,8 @@ class DatabaseOperations(BaseDatabaseOperations):
             with self.connection.cursor() as cursor:
                 cursor.execute(
                     "SELECT column_default FROM information_schema.columns "
-                    "WHERE table_schema = 'main' AND table_name = ? AND column_name = ?",
+                    "WHERE table_catalog = current_database() "
+                    "AND table_schema = 'main' AND table_name = ? AND column_name = ?",
                     [table, column],
                 )
                 row = cursor.fetchone()
@@ -541,9 +544,11 @@ class DatabaseOperations(BaseDatabaseOperations):
                     "SELECT nextval('%s') FROM generate_series(1, GREATEST(0, "
                     "(SELECT COALESCE(MAX(%s), 0) FROM %s) - "
                     "COALESCE((SELECT last_value FROM duckdb_sequences() "
-                    "WHERE sequence_name = '%s'), "
+                    "WHERE database_name = current_database() "
+                    "AND sequence_name = '%s'), "
                     "(SELECT start_value FROM duckdb_sequences() "
-                    "WHERE sequence_name = '%s') - 1)));"
+                    "WHERE database_name = current_database() "
+                    "AND sequence_name = '%s') - 1)));"
                     % (
                         quoted_seq,
                         self.quote_name(col),
