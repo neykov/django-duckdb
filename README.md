@@ -92,7 +92,11 @@ Three DuckDB 2.0 changes are visible in day-to-day use:
   "OPTIONS": {"error_on_division_by_zero": False}
   ```
 
-  The option is ignored on 1.x, which has no such setting.
+  The backend does not use DuckDB's `error_on_division_by_zero` setting,
+  which DuckDB deprecated and will remove. It compiles the divisor of `%` and
+  `Mod()` as `NULLIF(divisor, 0)` instead, so the option works on every DuckDB
+  version but covers only expressions the ORM builds, not raw SQL. Float
+  modulo by zero is `NaN` either way. On 1.x the result is already `NULL`.
 
 On 2.0 the backend also sets `default_transaction_invalidation_policy` to
 `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE`, which keeps DuckDB 1.x's behaviour of

@@ -444,32 +444,84 @@ class RowcountTests(TestCase):
 
 
 class DivisionByZeroTests(TestCase):
-    """Integer % by zero: NULL on DuckDB 1.x, DataError on 2.0 unless opted out."""
+    """
+    Modulo by zero: NULL on DuckDB 1.x, DataError on 2.0 unless
+    OPTIONS["error_on_division_by_zero"] is False, which compiles the divisor
+    as NULLIF(divisor, 0) instead of using DuckDB's deprecated setting.
+    """
 
-    def _modulo_by_zero(self, options=None):
+    def _evaluate(self, expression, options=None):
+        from django.db.models.sql import Query
+
         wrapper = _make_wrapper(options)
         try:
             wrapper.ensure_connection()
-            supported = wrapper._has_setting("error_on_division_by_zero")
+            compiler = Query(None).get_compiler(connection=wrapper)
+            sql, params = compiler.compile(expression)
             with wrapper.cursor() as cursor:
-                cursor.execute("SELECT 5 % %s", [0])
-                return supported, cursor.fetchone()[0]
+                cursor.execute("SELECT %s" % sql, params)
+                return sql, cursor.fetchone()[0]
         finally:
             wrapper.close()
 
+    @staticmethod
+    def _expressions():
+        from decimal import Decimal
+
+        from django.db.models import DecimalField, IntegerField, Value
+        from django.db.models.functions import Mod
+
+        integer = IntegerField()
+        return {
+            "% operator": Value(5, integer) % Value(0, integer),
+            "Mod()": Mod(Value(5, integer), Value(0, integer)),
+            "decimal %": Value(Decimal("5.5"), DecimalField(5, 2))
+            % Value(Decimal("0"), DecimalField(5, 2)),
+        }
+
     def test_raises_data_error_on_2_0(self):
+        import duckdb
         from django.db import DataError
 
-        try:
-            supported, value = self._modulo_by_zero()
-        except DataError:
-            return
-        self.assertFalse(supported, "DuckDB 2.0 should raise on % by zero")
-        self.assertIsNone(value)
+        for name, expression in self._expressions().items():
+            with self.subTest(name):
+                if _parse_version(duckdb.__version__) < (2,):
+                    self.assertIsNone(self._evaluate(expression)[1])
+                else:
+                    with self.assertRaises(DataError):
+                        self._evaluate(expression)
 
-    def test_option_restores_null(self):
-        _, value = self._modulo_by_zero({"error_on_division_by_zero": False})
-        self.assertIsNone(value)
+    def test_option_returns_null(self):
+        for name, expression in self._expressions().items():
+            with self.subTest(name):
+                sql, value = self._evaluate(
+                    expression, {"error_on_division_by_zero": False}
+                )
+                self.assertIn("NULLIF", sql)
+                self.assertIsNone(value)
+
+    def test_option_leaves_float_modulo_alone(self):
+        import math
+
+        from django.db.models import FloatField, Value
+
+        expression = Value(5.5, FloatField()) % Value(0.0, FloatField())
+        sql, value = self._evaluate(expression, {"error_on_division_by_zero": False})
+        self.assertNotIn("NULLIF", sql)
+        self.assertTrue(math.isnan(value))
+
+    def test_option_does_not_set_deprecated_setting(self):
+        wrapper = _make_wrapper({"error_on_division_by_zero": False})
+        try:
+            wrapper.ensure_connection()
+            if not wrapper._has_setting("error_on_division_by_zero"):
+                self.skipTest("DuckDB 1.x has no error_on_division_by_zero")
+            value = wrapper.connection.execute(
+                "SELECT current_setting('error_on_division_by_zero')"
+            ).fetchone()[0]
+            self.assertIs(value, True)
+        finally:
+            wrapper.close()
 
 
 class AttachedDatabaseIsolationTests(TestCase):

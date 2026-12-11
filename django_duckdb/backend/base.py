@@ -365,6 +365,66 @@ def _patch_duration_aggregates_for_duckdb():
 _patch_duration_aggregates_for_duckdb()
 
 
+def _patch_modulo_by_zero_for_duckdb():
+    """
+    OPTIONS["error_on_division_by_zero"] = False: integer modulo by zero
+    returns NULL instead of raising.
+
+    DuckDB 2.0 raises on integer and DECIMAL % by zero, where 1.x returned
+    NULL.  Its error_on_division_by_zero setting restores NULL, but DuckDB
+    deprecated that setting in the release that added it and will remove it,
+    so the backend does not use it: it compiles ``a % b`` and ``Mod(a, b)`` as
+    ``a % NULLIF(b, 0)``.  That needs no setting, works on every DuckDB
+    version, and NULLs only a zero divisor — unlike TRY(a % b), which would
+    also turn errors inside either operand into NULL.
+
+    Float divisors are left alone: DOUBLE % 0 is NaN, never an error, and the
+    setting did not change it either.
+    """
+    from django.core.exceptions import FieldError
+    from django.db.models import Value
+    from django.db.models.expressions import CombinedExpression
+    from django.db.models.functions import Mod, NullIf
+
+    def _guard_divisor(divisor):
+        try:
+            internal_type = divisor.output_field.get_internal_type()
+        except FieldError:
+            internal_type = None
+        if internal_type == "FloatField":
+            return divisor
+        return NullIf(divisor, Value(0))
+
+    def _nulls_zero_modulo(connection):
+        options = connection.settings_dict.get("OPTIONS") or {}
+        return options.get("error_on_division_by_zero", True) is False
+
+    def _combined_as_duckdb(self, compiler, connection, **extra_context):
+        # Subclasses (DurationExpression, TemporalSubtraction) have their own
+        # as_sql; self.as_sql below dispatches to it.
+        if self.connector == self.MOD and _nulls_zero_modulo(connection):
+            guarded = self.copy()
+            guarded.rhs = _guard_divisor(self.rhs)
+            return guarded.as_sql(compiler, connection, **extra_context)
+        return self.as_sql(compiler, connection, **extra_context)
+
+    def _mod_as_duckdb(self, compiler, connection, **extra_context):
+        if _nulls_zero_modulo(connection):
+            dividend, divisor = self.get_source_expressions()
+            guarded = self.copy()
+            guarded.set_source_expressions([dividend, _guard_divisor(divisor)])
+            return guarded.as_sql(compiler, connection, **extra_context)
+        return self.as_sql(compiler, connection, **extra_context)
+
+    if not hasattr(CombinedExpression, "as_duckdb"):
+        CombinedExpression.as_duckdb = _combined_as_duckdb
+    if not hasattr(Mod, "as_duckdb"):
+        Mod.as_duckdb = _mod_as_duckdb
+
+
+_patch_modulo_by_zero_for_duckdb()
+
+
 # Regex that matches %s (parameter placeholder) and %% (escaped percent).
 _PARAM_RE = re.compile(r"%%|%s")
 
@@ -978,8 +1038,8 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """True when *name* is a known DuckDB setting on this build."""
         # Inlined rather than bound: Quack cannot bind parameters yet (#323),
         # and *name* is always one of the backend's own setting names.
-        # current_setting() rather than duckdb_settings(): DuckDB 2.0.1 stopped
-        # listing some settings there (error_on_division_by_zero) that still work.
+        # current_setting() rather than duckdb_settings(): since 2.0.1,
+        # duckdb_settings() hides deprecated settings that still work.
         try:
             self.connection.execute(
                 "SELECT current_setting(%s)" % _sql_string(name)
@@ -1132,16 +1192,9 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 options.get(policy, "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"),
             )
 
-        # DuckDB 2.0 raises on integer % (Django's Mod) by zero, where 1.x
-        # returned NULL.  The 2.0 behaviour (matching PostgreSQL) is kept;
-        # setting this to False restores NULL.  Skipped on 1.x like the policy
-        # above: there the setting does not exist and NULL is the only option.
-        if "error_on_division_by_zero" in options and self._has_setting(
-            "error_on_division_by_zero"
-        ):
-            self._apply_session_setting(
-                "error_on_division_by_zero", options["error_on_division_by_zero"]
-            )
+        # OPTIONS["error_on_division_by_zero"] is not SET on the session:
+        # DuckDB deprecated that setting.  It changes how the backend compiles
+        # modulo instead — see _patch_modulo_by_zero_for_duckdb().
 
         # Load extensions before applying session settings (e.g. httpfs must be
         # loaded before S3 credentials can be SET).
