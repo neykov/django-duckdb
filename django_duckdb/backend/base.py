@@ -902,7 +902,12 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             row = self.connection.execute("SELECT ?::INTEGER", [1]).fetchone()
             result = row == (1,)
         except duckdb.InvalidInputException as e:
-            if "values were not provided" not in str(e).lower():
+            # 2.0.0's Quack drops the values; 2.0.1's refuses the statement.
+            msg = str(e).lower()
+            if (
+                "values were not provided" not in msg
+                and "cannot be executed while connect-ed" not in msg
+            ):
                 raise
             result = False
         self._binding_probed_on = self.connection
@@ -973,10 +978,15 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """True when *name* is a known DuckDB setting on this build."""
         # Inlined rather than bound: Quack cannot bind parameters yet (#323),
         # and *name* is always one of the backend's own setting names.
-        rows = self.connection.execute(
-            "SELECT 1 FROM duckdb_settings() WHERE name = %s" % _sql_string(name)
-        ).fetchall()
-        return bool(rows)
+        # current_setting() rather than duckdb_settings(): DuckDB 2.0.1 stopped
+        # listing some settings there (error_on_division_by_zero) that still work.
+        try:
+            self.connection.execute(
+                "SELECT current_setting(%s)" % _sql_string(name)
+            ).fetchall()
+        except duckdb.Error:
+            return False
+        return True
 
     # ------------------------------------------------------------------ #
     # Connection parameters                                                #
